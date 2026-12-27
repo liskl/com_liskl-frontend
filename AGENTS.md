@@ -34,6 +34,10 @@ docker compose up --build      # then open http://localhost:8080
 - **Social links** live in the header block at the top of `index.tmpl`, `server.tmpl`, `powerwall.tmpl`, `email.tmpl` and `gallery-liskl-networks-datacenter.tmpl`, so a change means editing all five. Only `index.tmpl` has the X icon. Profiles: `https://www.linkedin.com/in/liskl`, `https://github.com/liskl`, `https://x.com/loren_lisk`. Icons are 32x32 PNGs in `site/assets/img/` (`linkedin-logo.png`, `github-logo.png`, `x-logo.png`).
 - **References** (`#references` in `index.tmpl`) are inline HTML: one `recommend-N` modal per person, highest N first. `site/recommendations.json` holds the same recommendations as data, but no page loads it. Update both when adding one so they don't drift.
 
+## Open Source Contributions (`#open_source` in `src/index.tmpl`)
+
+Merged pull requests to repos owned by someone else, newest first, each linking the upstream repo and the PR with its merge month. Credit co-authors, and say "helped land" when the code is someone else's. Forks with no contributions of our own are not listed here or as personal projects.
+
 ## Recent News (`#recent_news` in `src/index.tmpl`)
 
 Newest first. Each entry is an `<li>` holding a `<strong>` heading and a nested `<ul class='sub'>` of `<li class='sub'>` items. Escape `&` as `&amp;`.

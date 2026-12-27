@@ -86,6 +86,44 @@
         </li>
       </ul>
 
+      <div id="open_source">
+        <h2>Open Source Contributions</h2>
+        <p>Pull requests merged into projects other people own.</p>
+        <ul>
+          <li>
+            <strong><a href='https://github.com/truenas/truenas-csi'>truenas/truenas-csi</a></strong>
+            <ul class='sub'>
+              <li class='sub'>Found and fixed missing filesystem resize tools in the driver image, which broke first mounts and volume expansion - <a href='https://github.com/truenas/truenas-csi/pull/26'>#26</a>, May 2026</li>
+            </ul>
+          </li>
+          <li>
+            <strong><a href='https://github.com/fanicia/kind-aws-irsa-example'>fanicia/kind-aws-irsa-example</a></strong>
+            <ul class='sub'>
+              <li class='sub'>Added automated teardown, multi-stack support and configurable AWS regions to this reference for using IAM Roles for Service Accounts (IRSA) in self-hosted Kubernetes clusters - <a href='https://github.com/fanicia/kind-aws-irsa-example/pull/1'>#1</a>, Jan 2026</li>
+            </ul>
+          </li>
+          <li>
+            <strong><a href='https://github.com/kubernetes-sigs/external-dns'>kubernetes-sigs/external-dns</a></strong>
+            <ul class='sub'>
+              <li class='sub'>Helped land CloudFront support for Route 53 alias records, with code by George Buckerfield - <a href='https://github.com/kubernetes-sigs/external-dns/pull/2498'>#2498</a>, Jan 2022</li>
+            </ul>
+          </li>
+          <li>
+            <strong><a href='https://github.com/sorenmat/k8s-rds'>sorenmat/k8s-rds</a></strong>
+            <ul class='sub'>
+              <li class='sub'>Added an option to skip the final snapshot when a database is deleted, building on work by @amazzalel-habib - <a href='https://github.com/sorenmat/k8s-rds/pull/101'>#101</a>, Jan 2022</li>
+              <li class='sub'>Upgraded the Kubernetes RDS provisioner from a pre-1.0 AWS SDK for Go v2 to v1.3.0, with @wgarunap - <a href='https://github.com/sorenmat/k8s-rds/pull/89'>#89</a>, Apr 2021</li>
+            </ul>
+          </li>
+          <li>
+            <strong><a href='https://github.com/nabancard/terraform-provider-kubernetes-yaml'>nabancard/terraform-provider-kubernetes-yaml</a></strong>
+            <ul class='sub'>
+              <li class='sub'>Added support for kubeconfig exec auth plugins - <a href='https://github.com/nabancard/terraform-provider-kubernetes-yaml/pull/5'>#5</a>, Apr 2021</li>
+            </ul>
+          </li>
+        </ul>
+      </div>
+
       <div id="recent_news">
         <h2>Recent News</h2>
         <ul>
@@ -98,7 +136,6 @@
                   <li class='sub'><strong><a href='https://github.com/liskl/coolledux-controller'>coolledux-controller</a></strong> - Go service for CoolLEDUX 16x96 RGB LED matrix signs over BLE with REST API, MQTT + Home Assistant auto-discovery, and animated text / image / countdown / scoreboard overlays</li>
                   <li class='sub'><strong><a href='https://github.com/liskl/FlashPaper'>FlashPaper</a></strong> - Self-hosted, self-destructing encrypted pastebin in Go, deployed to the homelab cluster - <a href='/flashpaper.html'>write-up</a></li>
                   <li class='sub'><strong><a href='https://github.com/liskl/ai-consensus-poc'>ai-consensus-poc</a></strong> - Multi-agent consensus prototype in Go</li>
-                  <li class='sub'><strong><a href='https://github.com/fanicia/kind-aws-irsa-example'>kind-aws-irsa-example</a></strong> - Contributed automated teardown, multi-stack support and configurable AWS regions to this reference for using IAM Roles for Service Accounts (IRSA) in self-hosted Kubernetes clusters</li>
                   <li class='sub'><strong>Shard</strong> - git-backed, graph-aware markdown notes service in Go and SvelteKit (private repo): <a href='/shard.html'>write-up</a></li>
                 </ul>
               </li>
@@ -169,7 +206,6 @@
               <li class='sub'>Open Source / Personal Projects:
                 <ul class='sub'>
                   <li class='sub'><strong>backstage-adr-plugin</strong> - Architecture Decision Record plugin for Backstage IDP, shipped in three phases: core foundation, CRUD + PR-backed workflow, and advanced filtering with saved filter presets</li>
-                  <li class='sub'><strong><a href='https://github.com/liskl/k8s-rds'>k8s-rds</a></strong> - Continued maintenance of the Kubernetes RDS provisioner</li>
                   <li class='sub'><strong>ai-consensus-poc</strong> (Dec 2025) - how the brain/child consensus loop works, with dashboard screenshots: <a href='/ai-consensus.html'>write-up</a></li>
                 </ul>
               </li>
