@@ -25,6 +25,7 @@ cd src && ./generate_site.sh   # must run from src/, it uses relative paths
 docker compose up --build      # then open http://localhost:8080
 ```
 
+- `generate_site.sh` adds a hash of each stylesheet to its link (`main.css?v=...`), so rebuild after editing `site/assets/css/` too, or returning visitors keep the old styles. The `.paper svg` rules are in both `main.css` (screen) and `print.css`.
 - CI never runs `generate_site.sh`. The image ships whatever `site/` holds in git, so rebuild after every template change and commit the template and the regenerated HTML together.
 - `header.tmpl` is only the `<head>` (stylesheets, the AdSense script) and the opening `<body>`. `footer.tmpl` holds the JS includes and closing tags. The visible page header (name plus social icons) is not shared: each page template starts with its own copy.
 
@@ -33,6 +34,13 @@ docker compose up --build      # then open http://localhost:8080
 - **Root-relative URLs** for anything in this repo (`/assets/css/main.css`, `/server.html`), so the site works on any hostname (local Docker, the homelab gateway). Never hardcode `https://www.liskl.com/...` for in-repo resources. External links (LinkedIn, GitHub, and so on) stay absolute.
 - **Social links** live in the header block at the top of `index.tmpl`, `server.tmpl`, `powerwall.tmpl`, `email.tmpl` and `gallery-liskl-networks-datacenter.tmpl`, so a change means editing all five. Only `index.tmpl` has the X icon. Profiles: `https://www.linkedin.com/in/liskl`, `https://github.com/liskl`, `https://x.com/loren_lisk`. Icons are 32x32 PNGs in `site/assets/img/` (`linkedin-logo.png`, `github-logo.png`, `x-logo.png`).
 - **References** (`#references` in `index.tmpl`) are inline HTML: one `recommend-N` modal per person, highest N first. `site/recommendations.json` holds the same recommendations as data, but no page loads it. Update both when adding one so they don't drift.
+
+## Homelab page (`src/server.tmpl`)
+
+Styles are the `.lab` rules in `main.css`. Headings use the self-hosted Saira Semi Condensed in `site/assets/fonts/`.
+
+- **Photos** sit in `.line` rows of two to four. Each `<figure>` carries its width divided by height as `--r`, which keeps a row at one height and full width. Landscape photos also get `class='wide'`, so they span both columns on a phone.
+- **The row of racks** at the top uses 340x780 crops in `site/assets/img/homelab/row/`, each linking to a section of the page.
 
 ## Papers (`src/papers/*.tmpl`)
 

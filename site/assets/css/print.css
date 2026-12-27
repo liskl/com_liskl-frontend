@@ -18,3 +18,15 @@ a{color:black;text-decoration:none;border-bottom:solid blue 1px;}
 #recent_news{display:none;}
 a:link:after,
 a:visited:after{content:" (" attr(href) ") ";font-size:70%;}
+.paper figure svg{width:100%;min-width:560px;max-width:760px;height:auto;}
+.paper svg text{font-family:Arial,Helvetica,sans-serif;font-size:13px;fill:#222;}
+.paper svg .muted{fill:#666;font-size:12px;}
+.paper svg .box{fill:#f7f7f7;stroke:#555;stroke-width:1.2;}
+.paper svg .accent{fill:#e3ebf5;stroke:#2c5282;stroke-width:1.4;}
+.paper svg .line{fill:none;stroke:#555;stroke-width:1.4;}
+.paper svg .bar{fill:#2c5282;}
+.paper svg .bar2{fill:#b7791f;}
+.lab .aisle{display:none;}
+.lab .line{display:flex;gap:10px;margin:10px 0;}
+.lab figure{flex:var(--r) 1 0;min-width:0;margin:0;break-inside:avoid;}
+.lab img{max-width:100%;height:auto;}
