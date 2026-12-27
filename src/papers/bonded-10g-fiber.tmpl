@@ -1,0 +1,178 @@
+<!-- title: Bonded 10 Gb Fiber for a Three-Node Cluster -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 7 of 10</p>
+      </div>
+
+
+      <h2 style='border:0;color:black;font-size:190%;'>Bonded 10 Gb Fiber for a Three-Node Cluster</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed July 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>Three small Kubernetes nodes shared a copper network. Two days before the migration, the storage path between two of them ran at 11 MB/s, and it was fixed by a physical recable rather than by configuration. Between 2026-07-08 and 2026-07-09 the cluster moved to two dual-port 10 Gb fiber links per node, and the copper was removed. The cluster addresses stayed fixed, and only the overlay network interface name changed. Each node's two ports were then bonded with IEEE 802.3ad link aggregation. Measured single-stream TCP between node pairs rose from 0.94 to 2.36 Gb/s on copper to 8.45 to 9.40 Gb/s on one fiber port, measured before the bond existed. The bond reports 20 Gb/s of link capacity, but no bonded throughput was measured, and one TCP stream cannot use more than one member. Removing a member lost no packets in six runs, and restoring one cost up to about 900 ms of intermittent loss. The main limitation is that all traffic now shares one switch. The paper gives the ordering, settings and failure modes needed to repeat the work, and says which steps were not verified.</p>
+        <p class='keywords'><strong>Keywords:</strong> LACP, link aggregation, 802.3ad, 10 Gb Ethernet, K3s, VXLAN, bonding, iperf3</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>A three-node cluster at home usually has one network, and that one network carries everything: API traffic, pod traffic, storage, internet egress, and the SSH session you open when something breaks. The question here was whether replacing that network with 10 Gb fiber, and bonding the two fiber ports on each node into one link aggregate, would make it faster and more survivable without creating a new way to lose all of it at once.</p>
+      <p>The hypothesis is narrow. If each node's two 10 Gb ports are bonded with IEEE 802.3ad link aggregation (LACP, the Link Aggregation Control Protocol), and the cutover is ordered so that a working path always exists, then each node has 20 Gb/s of aggregate link capacity, one failed port was lossless in the six removals tested, and single-stream throughput rises to what one 10 Gb port can carry. Single-stream throughput is the part most readers get wrong, and Section 2 explains why.</p>
+      <p>A reader who finishes this paper will know the order of operations, the settings that decide whether a bond works, the checks that prove each layer, and the failures that show where those checks lie. Section 7 explains how to repeat the work.</p>
+      <p>The cluster is K3s, a lightweight Kubernetes distribution, on three nodes: worker-02 (the server), worker-03 and vulcan. Storage is a TrueNAS machine (gringotts) reached over iSCSI and NFS. Two days before the migration, the storage path between vulcan and worker-02 ran at 11 MB/s. Part of that was a physical fault, and part was a CPU limit on the gateway, which is a separate fix.</p>
+      <h2 id='background'>2. Background</h2>
+      <h3>2.1 What a link aggregate does and does not do</h3>
+      <p>A bond presents several physical ports as one interface. Under mode 802.3ad, the Linux bonding driver uses the switch's LACP state to decide which ports are active, and spreads outgoing traffic across them with a transmit hash. The kernel documentation states the consequence directly: under 802.3ad, "no single connection will be able to utilize more than a single interface's worth of bandwidth" [<a href='#ref-1'>1</a>]. The layer3+4 hash used here "will not span multiple slaves" per connection [<a href='#ref-1'>1</a>].</p>
+      <p>So a bond of two 10 Gb ports gives 20 Gb/s to many flows that hash to different members, but one TCP stream between two nodes is still capped at one port. A test that opens one stream and reports 9 Gb/s has not measured the bond. It has measured a single port. Section 5 keeps these two cases apart.</p>
+      <p>The hash policy also has a known compromise. The same kernel documentation says that layer3+4 "is not fully 802.3ad compliant" and that fragmented traffic may be striped across interfaces and "may result in out of order delivery" [<a href='#ref-1'>1</a>]. For ordinary TCP flows this was not observed in this cluster, but it was not tested either.</p>
+      <h3>2.2 Why the overlay cares about the bond</h3>
+      <p>Pod-to-pod traffic rides flannel's VXLAN backend. VXLAN is, in the words of its specification, "a Layer 2 overlay scheme on a Layer 3 network" [<a href='#ref-6'>6</a>], so each pod packet is wrapped in a UDP datagram addressed to the node's real interface. flannel binds that device to a named interface, and in this change the name moved to the bond. Section 6 shows what happens when the bond is torn down under it.</p>
+      <h3>2.3 One large flat network</h3>
+      <p>Every node sits on one flat network, with path selection done by routes on the nodes rather than by VLANs. The network mask is wide enough that the pod network falls inside the on-link prefix. The kernel answers ARP for any of its addresses on any interface unless told otherwise, so a node can answer a peer's ARP for its pod gateway on the physical network. The sysctl arp_ignore controls this. Value 1 means "reply only if the target IP address is local address configured on the incoming interface" [<a href='#ref-2'>2</a>]. The leak was seen on 2026-07-09 and is closed with arp_ignore and arp_announce set on the bond and its members.</p>
+      <h2 id='design'>3. System Design and Mechanism</h2>
+      <h3>3.1 Order of operations</h3>
+      <p>The order of the change mattered more than any single setting, because the cluster's only links were the ones being changed. The first stage confirmed optics and link speeds on both ports of each node. The second bonded the spare port first. A switch places a port into a LAG and waits for LACP frames from the host. Until the host speaks LACP, the port shows link and receives LLDP but forwards no data. A capture of LACP frames (ethertype 0x8809) on the host shows whether the switch has a partner. Link lights do not.</p>
+      <p>The third stage drained the node. Cordoning alone was enough to make the database operator move every primary off the node within about ten seconds, so stateful pods were moved on purpose first. The fourth stage was the cutover, run from a transient systemd unit, because the script removes the interface carrying the SSH session. It is self-reverting: if the new bond does not obtain its expected address, the old profile is restored. The fifth stage changed only the interface name the overlay uses, so the node's internal address and its registration never changed. The sixth stage verified egress by resolving a name (Section 6.2). Only then was the second port added.</p>
+      <h3>3.2 Settings that decide whether the bond works</h3>
+      <p>Four bond options were used on every node: mode 802.3ad, miimon 100, lacp_rate fast, and xmit_hash_policy layer3+4. The kernel documentation describes miimon as the interval in milliseconds at which "the link state of each slave is inspected for link failures", and lacp_rate as the rate at which LACP partners are asked to send their frames, whose default is "slow", meaning every 30 seconds [<a href='#ref-1'>1</a>]. The fast setting was chosen for faster member detection; its effect on failure detection time was not measured here.</p>
+      <p>A fifth option, updelay, is the one that changed the restore behaviour. The documentation says it sets "the time, in milliseconds, to wait before enabling a slave after a link recovery has been detected", with a default of 0 [<a href='#ref-1'>1</a>]. The effect of setting it to 2000 is measured in Section 5.</p>
+      <p>Two host settings were not optional. The bond's MAC was cloned from one physical port, because NetworkManager otherwise gave the bond a random locally administered MAC that changed between reboots and broke a MAC-keyed DHCP reservation. The NetworkManager documentation defines the property as a request "that the device use this MAC address instead" [<a href='#ref-3'>3</a>]. The bond's member profiles also had to come up with the bond. The setting that controls this, connection.autoconnect-slaves, is marked "Deprecated 1.46. Use autoconnect-ports instead, this is just an alias" [<a href='#ref-3'>3</a>]. Its default is off, and when it is off the bond comes up with no members.</p>
+      <h3>3.3 Route pins and self-healing</h3>
+      <p>Two host routes pin storage and node traffic to the fiber, one to the storage target and one covering the node addresses. A carrier flap deletes them, and the Debian nodes do not reapply them on carrier return, so each host reapplies them on carrier events.</p>
+      <h2 id='method'>4. Method</h2>
+      <p>Throughput was measured with iperf3, one TCP stream per pair and direction for five seconds. The stream count of the July runs was not recorded, so the runs are treated as single-stream, which is what the iperf3 default of one stream would give [<a href='#ref-4'>4</a>][<a href='#ref-5'>5</a>]. Each table cell is one run as recorded.</p>
+      <p>Failover was measured with a continuous ping at 0.1 second resolution while one bond member was taken down and brought back. Member removal was repeated six times. Re-add timing was measured with n=5 per arm for the updelay comparison. These are small samples, and every number below is from one homelab, on one switch, in one week.</p>
+      <h2 id='results'>5. Results</h2>
+      <p>Table 1 separates three conditions that are easy to blur: copper before the change, one fiber port with no bond, and the bonded link. Only the first two have measured throughput. The bonded row reports link capacity, which is what the system reports, and not a measured transfer rate.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Throughput and failover by condition. Throughput values are single-stream TCP over five seconds. Copper and single-port values are from 2026-07-08. The bonded row is link capacity, not a measurement.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Copper (before)</th><th class='num'>One fiber port, no bond</th><th class='num'>Bonded (after)</th></tr></thead>
+          <tbody>
+            <tr><td>Single-stream TCP, six pair directions</td><td class='num'>0.94 to 2.36 Gb/s</td><td class='num'>8.45 to 9.40 Gb/s</td><td class='num'>Not measured</td></tr>
+            <tr><td>Link capacity reported by the system</td><td class='num'>2.5 Gb/s NICs; one link at 1 Gb/s</td><td class='num'>10 Gb/s per port</td><td class='num'>20 Gb/s per node</td></tr>
+            <tr><td>Packets lost on member removal (0.1 s ping)</td><td class='num'>n/a</td><td class='num'>n/a</td><td class='num'>0 over 6 runs</td></tr>
+            <tr><td>Packets lost on member restore (0.1 s ping)</td><td class='num'>n/a</td><td class='num'>n/a</td><td class='num'>Up to 9 (about 900 ms); median 2 default, 0 with updelay 2000 (n=5 per arm)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Figure 1 shows the per-pair numbers. Every fiber value is from one 10 Gb port on 2026-07-08, before the bond was built on 2026-07-09. Four of the six copper values involve worker-03, whose link had negotiated down to 1 Gb/s, so the copper baseline is mixed.</p>
+      <figure>
+        <svg viewBox='0 0 760 320' role='img' aria-label='Bar chart of single-stream TCP per node-pair direction, copper versus one fiber port, 2026-07-08'>
+          <text x='10' y='35'>worker-02 to worker-03</text>
+          <rect class='bar2' x='230' y='20' width='37.7' height='18'/>
+          <text x='273.7' y='34'>0.94 Gb/s copper</text>
+          <rect class='bar' x='230' y='42' width='376.0' height='18'/>
+          <text x='612.0' y='56'>9.40 Gb/s fiber</text>
+          <text x='10' y='85'>worker-03 to worker-02</text>
+          <rect class='bar2' x='230' y='70' width='37.8' height='18'/>
+          <text x='273.8' y='84'>0.94 Gb/s copper</text>
+          <rect class='bar' x='230' y='92' width='338.4' height='18'/>
+          <text x='574.4' y='106'>8.46 Gb/s fiber</text>
+          <text x='10' y='135'>worker-02 to vulcan</text>
+          <rect class='bar2' x='230' y='120' width='93.6' height='18'/>
+          <text x='329.6' y='134'>2.34 Gb/s copper</text>
+          <rect class='bar' x='230' y='142' width='351.6' height='18'/>
+          <text x='587.6' y='156'>8.79 Gb/s fiber</text>
+          <text x='10' y='185'>vulcan to worker-02</text>
+          <rect class='bar2' x='230' y='170' width='94.4' height='18'/>
+          <text x='330.4' y='184'>2.36 Gb/s copper</text>
+          <rect class='bar' x='230' y='192' width='366.0' height='18'/>
+          <text x='602.0' y='206'>9.15 Gb/s fiber</text>
+          <text x='10' y='235'>worker-03 to vulcan</text>
+          <rect class='bar2' x='230' y='220' width='37.8' height='18'/>
+          <text x='273.8' y='234'>0.94 Gb/s copper</text>
+          <rect class='bar' x='230' y='242' width='338.0' height='18'/>
+          <text x='574.0' y='256'>8.45 Gb/s fiber</text>
+          <text x='10' y='285'>vulcan to worker-03</text>
+          <rect class='bar2' x='230' y='270' width='37.7' height='18'/>
+          <text x='273.7' y='284'>0.94 Gb/s copper</text>
+          <rect class='bar' x='230' y='292' width='375.6' height='18'/>
+          <text x='611.6' y='306'>9.39 Gb/s fiber</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> Single-stream TCP per direction, five seconds, 2026-07-08. In each pair the upper bar is copper and the lower bar is fiber. Four of six copper values involve worker-03, whose link was at 1 Gb/s. Fiber values are one 10 Gb port before the bond.</figcaption>
+      </figure>
+
+      <p>The single-stream range rose from 0.94 to 2.36 Gb/s on copper to 8.45 to 9.40 Gb/s on one fiber port, a per-pair ratio of about 3.8 to 10, and the gain came from the move to 10 Gb links, not from bonding. The bond has not been measured with a single stream, and the kernel documentation says it cannot raise that number [<a href='#ref-1'>1</a>]. A separate pod-overlay measurement from the same day was 8.94 Gb/s across the VXLAN path, with duration and direction not recorded.</p>
+      <p>The copper-to-fiber gain is what a reader should expect to reproduce. The bonded gain for many parallel flows is a hypothesis this work did not test. Section 7 gives the test.</p>
+      <p>Losing a member was lossless in all six runs. Restoring one was not: the re-add lost up to 9 packets, about 900 milliseconds, intermittently. Setting updelay to 2000 milliseconds moved the median loss on re-add from 2 packets to 0 and the mean from 4.0 to 1.25 over five runs per arm. One run still lost 8 packets, so updelay reduced the blip without removing it. The cause was not established.</p>
+      <h2 id='failures'>6. What Failed, and What It Taught</h2>
+      <p>Three incidents happened during the bonding work, all on 2026-07-09, and each one passed a check that looked adequate. Each is described with its symptom, the cause, and the recognition pattern.</p>
+      <h3>6.1 The bond master that removed the overlay</h3>
+      <p>While bonding the first node, the bond profile was reloaded with a connection-down command on the bond master. The node stayed Ready, ping worked, and the bond reported two ports at 20 Gb/s. Only pod traffic was dead, in both directions, and telemetry exporters logged deadline errors. The kernel log read "bond0 (unregistering): Released all slaves". Taking down a bond master unregisters the bond device, and the VXLAN device on it went with it. A restart of the K3s agent on that node, about four seconds, restored the overlay.</p>
+      <p>Recognition: a Ready node with a healthy bond and dead pod traffic. Check the overlay device and its routes in both directions. Reload a bond with a device-level reapply, and bring down single members rather than the master.</p>
+      <h3>6.2 A ping is not a DNS test</h3>
+      <p>The cutover guard pinged three addresses. All three sat on the same flat network, so the kernel reached them on-link and the check passed, though the node had no default route and no upstream DNS. Those settings had been copied from a management-only profile. The fault stayed latent until a drain moved an ingress controller onto the node, and its image pulls and lookups failed.</p>
+      <p>Recognition: a node where ping by address works and name resolution fails, or a fresh pod that cannot pull images. The fix to the check is to resolve a name the node actually needs, and to check that a default route exists. A check whose failure mode is not reachable from the change cannot validate the change. The egress guard could not fail on this change because every target it pinged was on the link.</p>
+      <h3>6.3 The reboot that exposed old drift</h3>
+      <p>The planned reboot that verified the bonds also exposed two older problems. One was a kernel inotify limit set on two nodes but never on the third, which showed only when every pod restarted at once. The other was a DNS search-path setting that the change had introduced on one node. Neither was caused by the bond, but a reboot is the widest test a system gets, so drift checks belong before it.</p>
+      <h3>6.4 Silent failures in the bonding tools</h3>
+      <p>Some failures were silent. Without the ifenslave package, ifupdown builds no bond and reports nothing. A member port kept a stray dhcpcd process after its stanza was removed early, and took a link-local address it must never hold.</p>
+      <p>The arp_ignore hardening was suspected of causing the pod outage in 6.1. An A/B test set it to 0 and to 1, and pod traffic was lost at both settings, so it was not the cause. It is still required, for the separate leak described in Section 2.3.</p>
+      <h2 id='replicate'>7. Replicating This</h2>
+      <p>This section explains the work well enough to repeat it on your own hardware. It does not contain configuration to copy. Each setting named here should be checked against the upstream documentation for the version you run, and the references point to where that check happens. The homelab repository that holds the live configuration is private, and nothing from it is reproduced here. What follows is distilled from one cluster and has not been rehearsed as a standalone procedure. Try it first on a machine you can reach with a keyboard and a screen, because a mistake here removes the connection you would use to fix it.</p>
+      <h3>7.1 Prerequisites and the smallest useful setup</h3>
+      <ul class='points'>
+        <li>Hardware used: three x86 nodes, each with a dual-port 10 Gb SFP+ NIC of the Intel 82599 family (ixgbe driver) and multimode SR optics. Two nodes needed the ixgbe option allow_unsupported_sfp to accept OEM optics. The switch needs LACP support.</li>
+        <li>Software used: Debian 13 (kernel 6.12) with ifupdown, ifenslave and dhcpcd on two nodes, and Ubuntu 25.04 (kernel 6.14) with NetworkManager on one. Package versions were not recorded.</li>
+        <li>Knowledge: Linux bonding, static routes, and the kernel's bonding status files. Familiarity with an overlay CNI helps for Section 6.</li>
+        <li>Smallest setup: two hosts, one LACP switch, two ports per host, one iperf3 test and one ping failover test. This smaller setup is untested in this exact form.</li>
+      </ul>
+      <h3>7.2 Record the baseline before touching anything</h3>
+      <p>Start by measuring the link as it is. Run single-stream TCP between two hosts for five seconds, once per direction, and keep the output. The iperf3 defaults are a 10-second test and one parallel stream [<a href='#ref-4'>4</a>][<a href='#ref-5'>5</a>], so set the duration and record the stream count. Without a baseline on the same pair of hosts, the copper-to-fiber gain in Section 5 cannot be reproduced.</p>
+      <h3>7.3 Create the bond with one member</h3>
+      <p>Create the bond on the host with one port as its only member, before the switch knows about the second port. On a NetworkManager host this is a bond connection with mode 802.3ad, a 100 ms MII check, LACP rate fast, and the layer3+4 transmit hash, named with the kernel option names [<a href='#ref-1'>1</a>]. The port-autoconnect property must be on, or the bond comes up with no members and carries nothing [<a href='#ref-3'>3</a>]. The cloned MAC must be set (Section 3.2). On ifupdown hosts, install ifenslave first, because without it ifupdown silently ignores every bond option. Those key names were not checked against the ifupdown manual.</p>
+      <p>Add the second port only after the switch confirms the first. Put the first port into a LACP group on the switch, then confirm on the host that LACP frames arrive and that the bond reports one active member with a partner. Only then add the second port to the host bond and the switch LAG, and confirm that both members are active.</p>
+      <h3>7.4 Verification, and what a false pass looks like</h3>
+      <p>Check the bond state in the kernel's bonding status file. Expect mode 802.3ad, MII status up, two active members, and a partner key that matches the switch LAG. The false pass is a bond with two members showing link up and no LACP partner, which shows 10 Gb/s per port and carries no data. Confirm the partner with a capture of LACP frames. Then read the bond's speed from sysfs, which should be 20000. That number shows capacity only.</p>
+      <p>Test stream behaviour. One stream for five seconds should give roughly one port's worth, about 9 Gb/s, because one connection cannot span members [<a href='#ref-1'>1</a>]. Four parallel streams should exceed one port if the hash spreads them across members. That second test is the one that shows the bond doing work, and this paper did not record it for the bonded links. A high single-stream number is not evidence of the bond.</p>
+      <p>Test name resolution too. Resolve a name that the node actually needs, and confirm the default route exists. A ping by address passes on a node that has no default route and no upstream DNS, because the target sits on the local network and the kernel reaches it directly. The false pass here is a green egress check that never left the local network.</p>
+      <p>Test failover with a continuous ping at 0.1 second resolution, and take one member down at the member level, not the master. Expect no loss on the down. Expect some loss on the return, and expect it to be smaller with a longer updelay. The false pass is a master-level down, which unregisters the bond device and any overlay device on it. What you see is a node that stays Ready while its pod traffic stops, and it is the failure in Section 6.1.</p>
+      <h3>7.5 Backing out, and what can lose access</h3>
+      <p>Keep the old single-port profile with autoconnect disabled, so it can be brought back by hand. Make the change with console access, because the cutover removes the interface carrying the session. A bond master change on a host with an overlay can remove the overlay device, so plan the overlay agent restart in advance. Never remove the last working path before its replacement is verified. If a host loses its only path, recovery is physical, and the old profile is what the console restores.</p>
+      <h3>7.6 Traps to recognise</h3>
+      <p>A bond that comes up with zero members after a reboot shows zero ports and status down, and the fix is the port-autoconnect property, not a rebuild. A bond master taken down leaves a kernel line that the bond device is unregistering. A bond MAC that changes across reboots means the cloned address is missing. A pod gateway answering on the physical network points at arp_ignore left at 0 on a network whose mask also covers the pod range [<a href='#ref-2'>2</a>].</p>
+      <h3>7.7 Suggested extensions</h3>
+      <ul class='points'>
+        <li>Measure single-stream and four-stream throughput on the bond, and report the ratio. This is the number this paper lacks.</li>
+        <li>Compare the layer2 and layer3+4 hash policies on the same pair of hosts, and check the kernel's counters for reordering.</li>
+        <li>Sweep updelay across three or four values, with at least ten runs per arm, to see whether the re-add loss has a floor.</li>
+        <li>Compare lacp_rate fast and slow on your switch and measure how long a failed member takes to leave the aggregate.</li>
+        <li>Build a direct host-to-host LACP pair without a switch. This work did not test it.</li>
+      </ul>
+      <h2 id='discussion'>8. Discussion</h2>
+      <p>The useful result is the method: the order of operations, and the checks that could have failed. Two of the three incidents came from checks that could not fail for the change being made.</p>
+      <p>The bond also added a single point of failure that the copper network did not have in the same form. The copper network had a second path, a management connection, and a slower fallback. The fiber network has none of these, so a failed switch takes everything down together. The trade was accepted for this lab. A service with an availability target would need a different design.</p>
+      <h3>8.1 Limitations</h3>
+      <ul class='points'>
+        <li>One homelab, one switch, one week. Each copper and fiber cell is one run, with a five-second test and an unrecorded stream count.</li>
+        <li>No bonded throughput was measured. The 20 Gb/s figure is link capacity.</li>
+        <li>The re-add blip is sub-second and intermittent. It was reduced but not removed, and its cause is not established.</li>
+        <li>The switch is a single point of failure. The design does not address switch redundancy.</li>
+        <li>The copper baseline includes a link negotiated down to 1 Gb/s.</li>
+        <li>The claims were checked against kernel, NetworkManager and iperf3 documentation and the change record.</li>
+      </ul>
+      <h2 id='conclusion'>9. Conclusion</h2>
+      <p>Moving three nodes from copper to 10 Gb fiber raised measured single-stream TCP between node pairs from roughly 0.9 to 2.4 Gb/s to roughly 8.5 to 9.4 Gb/s, measured on one port before the bond. Bonding gave 20 Gb/s of link capacity, lost no packets on member removal in six runs, and lost a few on restore. The bond does not raise a single stream above one port, and this paper did not measure its effect on parallel flows.</p>
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Linux kernel documentation, <em>Linux Ethernet Bonding Driver</em> (modes, xmit_hash_policy, miimon, updelay, lacp_rate). <a href='https://docs.kernel.org/networking/bonding.html'>https://docs.kernel.org/networking/bonding.html</a></li>
+        <li id='ref-2'>Linux kernel documentation, <em>IP Sysctl</em> (arp_ignore, arp_announce). <a href='https://docs.kernel.org/networking/ip-sysctl.html'>https://docs.kernel.org/networking/ip-sysctl.html</a></li>
+        <li id='ref-3'>NetworkManager project, <em>nmcli settings reference</em> (connection.autoconnect-slaves deprecation, 802-3-ethernet.cloned-mac-address, bond.options). <a href='https://networkmanager.dev/docs/api/latest/nm-settings-nmcli.html'>https://networkmanager.dev/docs/api/latest/nm-settings-nmcli.html</a></li>
+        <li id='ref-4'>ESnet, <em>iperf3 invocation</em> (test duration default). <a href='https://software.es.net/iperf/invoking.html'>https://software.es.net/iperf/invoking.html</a></li>
+        <li id='ref-5'>iperf3 documentation mirror, <em>iperf3 user documentation</em> (default of one parallel stream). <a href='https://iperf.fr/iperf-doc.php'>https://iperf.fr/iperf-doc.php</a></li>
+        <li id='ref-6'>M. Mahalingam et al., <em>Virtual eXtensible Local Area Network (VXLAN)</em>, RFC 7348, IETF, 2014. <a href='https://www.rfc-editor.org/rfc/rfc7348'>https://www.rfc-editor.org/rfc/rfc7348</a></li>
+      </ol>
+
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>

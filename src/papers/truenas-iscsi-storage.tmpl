@@ -1,0 +1,186 @@
+<!-- title: Moving Stateful Workloads from Local Disk to iSCSI on a TrueNAS Appliance -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 6 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Moving Stateful Workloads from Local Disk to iSCSI on a TrueNAS Appliance</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed May 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>Two stateful workloads in a three-node K3s cluster, an S3-compatible object store and a game server, kept their data on the local disk of one node. Their volumes were moved to block storage on a TrueNAS appliance, provisioned dynamically by the official TrueNAS CSI driver over iSCSI. The premise was that a home cluster can get network-attached, thin-provisioned, snapshot-capable volumes with an open-source driver and no custom code, provided the cutover is done as a reversible sequence. The migration copied both data sets with verification passes that reported zero differences, and thin provisioning released about 543 GiB of pool reservation on one volume. The first failures were configuration mismatches (a topology flag, a kubelet path, an iSCSI base name, and missing filesystem resize tools). Pod and controller status did not reveal the node-side ones. The most important failure was a backup CronJob that kept reading the retired volume for 42 nights. Every run exited zero. The measurements come from one homelab and one cutover per workload, and no I/O benchmark was taken.</p>
+        <p class='keywords'><strong>Keywords:</strong> Kubernetes, CSI, iSCSI, TrueNAS, ZFS, persistent volumes, storage migration, backup verification</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>A home Kubernetes cluster usually stores its volumes on the local disk of whichever node the pod landed on. That is simple, and it fails in three ways that matter. A pod that moves cannot take its data with it. A disk failure takes the data and the node together. And the backup path for that data is whatever script was written first. Enterprise clusters solve this with a storage array and a CSI driver. A home lab can run the same pattern on a NAS that already has a ZFS pool, provided the driver is free and the NAS speaks iSCSI.</p>
+      <p>The central hypothesis of this work was: <strong>a dynamically provisioned iSCSI volume from a ZFS appliance can replace node-local volumes for two workloads with a reversible cutover, a verified data copy, and no custom driver code.</strong></p>
+      <p>At the end, a reader should have a working mental model of the attach, stage, and publish path that a CSI iSCSI volume follows, the ordered cutover sequence that keeps a rollback possible, and a list of checks that distinguish a real pass from a false one. Section 6 explains how to reproduce the setup on another cluster and notes which parts were not checked against source.</p>
+
+      <h2 id='background'>2. Background</h2>
+      <p>Kubernetes separates a volume's request from its realisation. A PersistentVolumeClaim (PVC) asks for capacity and an access mode, and a StorageClass names the provisioner and its parameters. The access mode ReadWriteOnce means that <q>the volume can be mounted as read-write by a single node</q> [<a href='#ref-1'>1</a>]. The reclaim policy decides what happens to the volume when the claim is deleted. Under Retain, <q>the Retain reclaim policy allows for manual reclamation of the resource</q> [<a href='#ref-1'>1</a>]. A migration that keeps the old volume with Retain gives a rollback path, and also leaves the old volume reachable by anything that still names it.</p>
+      <p>The Container Storage Interface (CSI) splits the work into controller calls and node calls. The controller side handles creation and attachment, and the node side handles staging and publishing into a pod. The CSI specification defines a readonly flag on both the controller publish and the node publish calls, and a capability for a volume that is published once as read-only on a single node [<a href='#ref-2'>2</a>]. Attachment and mounting therefore happen in different places, and a read-only mount in a pod does not change which node may attach the volume.</p>
+      <p>The TrueNAS CSI driver (driver <code>csi.truenas.io</code>) provisions NFS shares and iSCSI targets on a TrueNAS SCALE appliance through its JSON-RPC websocket API. For iSCSI, each volume is a ZFS volume (ZVOL) with an iSCSI target and an extent. The node plugin logs in to the target with open-iscsi and formats or mounts the device [<a href='#ref-9'>9</a>]. iSCSI names the target with an IQN, and a discovery call (SendTargets) returns the names a portal offers [<a href='#ref-14'>14</a>]. A ZVOL can be created sparse. A sparse volume has no reservation, while a non-sparse one gets a reservation equal to its size [<a href='#ref-3'>3</a>].</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>The cluster is three K3s nodes with no shared storage. The appliance has one ZFS pool with enough free space to over-commit thin volumes. Two StorageClasses were used in the design: a block class for the object store and the game world, and an NFS class that was not part of this work. The block class uses <code>protocol: iscsi</code>, a parent dataset that the driver creates volumes under, sparse ZVOLs, and <code>allowVolumeExpansion</code>. Snapshots use a VolumeSnapshotClass backed by the same driver, with the external snapshotter CRDs and controller installed first.</p>
+      <figure>
+        <svg viewBox='0 0 760 260' role='img' aria-label='Data path from pod to iSCSI volume and back'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='20' y='30' width='150' height='56' rx='4'/>
+          <text x='95' y='63' text-anchor='middle'>Pod</text>
+          <rect class='box' x='215' y='30' width='130' height='56' rx='4'/>
+          <text x='280' y='63' text-anchor='middle'>PVC</text>
+          <rect class='box' x='390' y='30' width='150' height='56' rx='4'/>
+          <text x='465' y='63' text-anchor='middle'>StorageClass</text>
+          <rect class='box' x='585' y='30' width='150' height='56' rx='4'/>
+          <text x='660' y='63' text-anchor='middle'>CSI controller</text>
+          <path class='line' d='M170 58H215' marker-end='url(#arrow)'/>
+          <path class='line' d='M345 58H390' marker-end='url(#arrow)'/>
+          <path class='line' d='M540 58H585' marker-end='url(#arrow)'/>
+          <rect class='box' x='585' y='170' width='150' height='56' rx='4'/>
+          <text x='660' y='203' text-anchor='middle'>ZVOL on appliance</text>
+          <path class='line' d='M660 86V170' marker-end='url(#arrow)'/>
+          <text x='668' y='132'>create ZVOL</text>
+          <rect class='box' x='215' y='170' width='130' height='56' rx='4'/>
+          <text x='280' y='203' text-anchor='middle'>iSCSI session</text>
+          <path class='line' d='M585 198H345' marker-end='url(#arrow)'/>
+          <text x='465' y='188' text-anchor='middle'>login by target IQN</text>
+          <rect class='box' x='20' y='170' width='150' height='56' rx='4'/>
+          <text x='95' y='203' text-anchor='middle'>Node plugin</text>
+          <path class='line' d='M215 198H170' marker-end='url(#arrow)'/>
+          <path class='line' d='M95 170V86' marker-end='url(#arrow)'/>
+          <text x='103' y='132'>mount</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> Path of one dynamically provisioned iSCSI volume. The controller creates the ZVOL through the appliance API, the node plugin logs in to the target, and the mounted filesystem reaches the pod. Arrows show the direction of the request.</figcaption>
+      </figure>
+      <p>The design has two consequences that shaped everything after it. First, the block volume is RWO, so the object store could not run two replicas and the game server could not roll with overlap. Second, the data is no longer on any node, so a node can be drained or replaced without moving data. The cost is that a node failure now depends on the appliance and on the iSCSI session.</p>
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The work ran in an order chosen so that each stage could be undone. The driver went in first, against an empty pool, and was proven with throwaway volumes. Then each workload got a second, empty claim beside its running claim. Only after the copy was verified did the workload's Deployment change to point at the new claim. This ordering is the most reusable part of the work, so it is laid out here as a sequence.</p>
+      <ul class='points'>
+        <li>Install the driver and StorageClasses. Check the node registration (next paragraph), not only the controller pods.</li>
+        <li>Create a sized, sparse destination claim beside the running one. Nothing mounts it yet.</li>
+        <li>Patch the source PersistentVolume to Retain, suspend the reconciler for the workload, scale the workload to zero.</li>
+        <li>Run one Job that mounts both claims and copies the tree. Then run a verification pass that reports differences.</li>
+        <li>Change the Deployment's claim name. Resume the reconciler. Keep the old claim and volume until a rollback window has passed.</li>
+        <li>Find and move every other reference to the old claim, including backup jobs. This is the step that was missed.</li>
+      </ul>
+      <p>Node registration needs its own check, described in Section 6.3. Node pods being Ready proves nothing about it.</p>
+      <p>The driver's own release manifest also needed one change at provisioning time. The v1.1.0 manifest still passes <code>--feature-gates=Topology=true</code> to the provisioner [<a href='#ref-11'>11</a>]. In the first test the provisioner waited for topology labels that the driver never publishes, and PVCs stayed Pending. Removing the gate was not enough. The homelab fix added <code>--immediate-topology=false</code> to the provisioner arguments, which lets an Immediate-binding class provision against any node. That flag is not in the upstream manifest, and its behaviour was confirmed only against the provisioner version in use at the time.</p>
+      <p>A backup Job that reads a live RWO volume must be scheduled onto the node that holds the attachment, which is why the design uses required affinity rather than a preference (Section 6.7).</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>Table 1 lists the measured cutover facts. Each figure comes from a single run recorded in the change history at the time. No run was repeated, and none was timed.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Cutover measurements, May 2026, one run per workload.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Before</th><th class='num'>After</th></tr></thead>
+          <tbody>
+            <tr><td>Object store data, copied tree</td><td class='num'>local-path claim, 50 GiB</td><td class='num'>iSCSI claim, 500 GiB sparse</td></tr>
+            <tr><td>Object store copy size</td><td class='num'>9,464,360,507 bytes</td><td class='num'>verify pass: 0 changes</td></tr>
+            <tr><td>Object store ZVOL reservation</td><td class='num'>about 543 GiB</td><td class='num'>0 (about 10 GiB data)</td></tr>
+            <tr><td>Game world copy size</td><td class='num'>678,566,552 bytes</td><td class='num'>678,582,936 bytes, 0 changes</td></tr>
+            <tr><td>Pre-cutover world backup</td><td class='num'>252 MiB tarball</td><td class='num'>taken 2026-05-24 02:21Z</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The reservation figure is the largest measured saving. Thin provisioning was not a feature the migration aimed at, but the ZVOL for the object store had been created thick. Converting its reservation to zero released about 543 GiB, and the service kept running throughout, because the reservation change was made through the appliance API while the service ran. The sparse flag itself applies only at creation, so existing volumes need the reservation changed through the appliance API.</p>
+      <p>The world copy grew by 16,384 bytes. The change history attributes this to filesystem metadata on the freshly formatted volume. A verification pass that reports zero changes is the only evidence of correctness here. Byte totals are necessary but not sufficient, so the verify pass, which compares files rather than totals, is the evidence that counts.</p>
+      <p>Table 2 lists the failures. Each one passed its immediate check and failed later, so the table records the symptom that appeared, the cause, and the check that would have caught it earlier.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 2.</strong> Failures during the work, what they looked like, and the check that would have caught each one.</caption>
+          <thead><tr><th>Symptom</th><th>Cause</th><th>Earlier check</th></tr></thead>
+          <tbody>
+            <tr><td>PVCs Pending, <q>no available topology found</q></td><td>Provisioner topology check on an Immediate class</td><td>Provision one PVC from the empty class and wait for Bound</td></tr>
+            <tr><td>Driver absent from CSINode while pods Ready</td><td>Registration socket under the wrong kubelet root</td><td>Read CSINode and list the socket under the watched root</td></tr>
+            <tr><td>Mount fails with iscsiadm exit 21 after discovery succeeds</td><td>Configured IQN base differed from the appliance base</td><td>Compare discovery output with the configured base</td></tr>
+            <tr><td>First mount fails once, then succeeds on retry</td><td>resize2fs missing from the image</td><td>Look for resize2fs inside the node container</td></tr>
+            <tr><td>Backup Jobs green for 42 nights</td><td>CronJob still mounted the retired claim</td><td>Inspect a backup's contents for recent file times</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The last row is the important one. The migration changed the workload's claim and not its backup's claim. Every backup Job succeeded, uploaded an object of the expected kind, and archived a complete copy of a world that had stopped changing on 2026-05-24. The failure was found on 2026-07-05, when a required affinity added to the Minecraft backup Job made its verification run Pending and exposed the mismatch. The affinity change did not cause the bug. It made a bug that had been invisible for six weeks visible. The fix changed the claim name, and the verification was content-based: the new archive held world files whose modification times fell minutes before the test run.</p>
+      <p>Upstream, the resize-tools failure was reported as truenas/truenas-csi issue 25 with a reproduction and a one-line fix [<a href='#ref-7'>7</a>]. A pull request adding the two <code>-extra</code> packages and an explanatory comment was merged on 2026-05-26, the day the issue closed [<a href='#ref-8'>8</a>]. The v1.1.0 Dockerfile now carries both packages [<a href='#ref-10'>10</a>], and the homelab's local workaround was removed when the driver was upgraded to v1.1.1 on 2026-06-25.</p>
+
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p><strong>Prerequisites.</strong> You need a ZFS appliance with an iSCSI service and a pool with free space for thin volumes, a K3s or other Kubernetes cluster with open-iscsi installed on every node that mounts volumes, and some comfort with Kubernetes storage objects and basic iSCSI terms (portal, IQN, discovery). The homelab used TrueNAS SCALE 25.10.3.1, the driver v1.0.3 at install and v1.1.1 after a June upgrade, K3s v1.36.0 on Debian 13 workers, and external snapshotter v8.5.0. The homelab record gives SCALE 25.10.0 or later as the requirement for v1.1.x, which I did not confirm in the README. The smallest setup that would still work is one worker and one claim with one pod. I have not tested that smaller setup.</p>
+      <p>What follows is distilled from one cluster and one migration. It has not been rehearsed as a standalone procedure. Moving storage can destroy the only copy of your data, so take a backup that you have opened and checked, and practise on a volume you can afford to lose.</p>
+
+      <h3>6.1 Appliance access</h3>
+      <p>Create a dedicated appliance user with an API key limited to the calls the driver makes: pool and dataset operations, the NFS and iSCSI sharing services, and snapshots. The homelab's privilege names were not checked against the driver source, so derive your own list. Keep the key in your cluster's secret mechanism. The controller should return the pool list through an authenticated call. The false pass to watch for is a connection that succeeds while authenticated calls fail. The homelab's v1.0.3 driver did exactly that on a newer TrueNAS release: an unauthenticated ping answered, the logs reported a successful ping, and every provisioning call failed. Backing out is cheap at this stage because nothing has been provisioned.</p>
+
+      <h3>6.2 The iSCSI base name</h3>
+      <p>Each iSCSI target has a full IQN [<a href='#ref-14'>14</a>]. The driver builds target names from a configured base and then logs in to them, so that base must match the prefix the appliance advertises. The homelab first used a guessed base, and the appliance's real base had been set long before. Discovery still returned targets, because discovery only proves the portal is reachable. The login used the guessed name and failed with iscsiadm exit status 21. Run a SendTargets discovery by hand against the portal, read the prefix from the returned names, and use exactly that string in the driver's configuration. The check is that every discovered name begins with the configured base. Changing the base later renames every existing target, so settle it before the first volume.</p>
+
+      <h3>6.3 Kubelet registration</h3>
+      <p>The node plugin registers with the kubelet through a socket under the kubelet's root directory. The upstream README lists a K3s-specific root [<a href='#ref-9'>9</a>], while the release manifest hard-codes the Kubernetes default [<a href='#ref-11'>11</a>]. On the homelab's K3s install the kubelet watched the default root, and the socket created under the documented K3s path was never picked up. Find the registration directory your kubelet watches, and make the manifest agree with it. Nothing in the install reports the mismatch. Node pods reach Ready and controller pods look healthy either way. The reliable check is the CSINode object for each worker, which must list the driver name on every worker that mounts volumes. A false pass is a node pod that is Ready while CSINode lists only other drivers, which is the state the homelab saw on two of its three nodes. The node plugin also calls iscsiadm through a shim in the host namespace, so open-iscsi and an active iscsid are needed on each worker. Backing out means reverting the manifest and rolling the node daemon set, which is safe while no pod uses a volume.</p>
+
+      <h3>6.4 Provisioner settings and the StorageClass</h3>
+      <p>The external provisioner decides whether a claim can be provisioned before any pod exists. The v1.1.0 manifest still passes a topology feature gate [<a href='#ref-11'>11</a>], and the driver does not publish topology labels. With immediate binding, the provisioner then waits for topology that never arrives, and claims stay Pending. The homelab removed the gate and set a further provisioner argument, <code>--immediate-topology=false</code>, which lets immediate-binding claims provision without topology. That argument is not in the upstream manifest and was confirmed only on the homelab's provisioner version, so check its name against yours. The StorageClass follows the shape of the upstream iSCSI example [<a href='#ref-10'>10</a>]: protocol, compression, block sizes, reclaim policy, immediate binding, and expansion. Two parameters matter for a home pool and are absent from the README tables but read by the controller [<a href='#ref-9'>9</a>]. The dataset path decides where ZVOLs land. The sparse flag creates thin ZVOLs without a reservation, and it applies only at creation, so existing volumes need their reservation changed on the appliance. The iSCSI networks parameter should name only the storage network. The check is a one-gibibyte test claim that binds, a pod that mounts it and writes a marker, and the ZVOL visible under the expected dataset. The false pass is a claim that binds while its pod stays in ContainerCreating with a mount error, which points back at 6.2 or 6.3. Back out by deleting the test claim. With reclaim policy Delete, the ZVOL goes with it.</p>
+
+      <h3>6.5 Resize tools in the node image</h3>
+      <p>Expansion needs the filesystem tools inside the node container. On Alpine, <code>resize2fs</code> is in <code>e2fsprogs-extra</code>, while the base <code>e2fsprogs</code> package has the check and format tools [<a href='#ref-5'>5</a>, <a href='#ref-6'>6</a>]. Without the extra packages, a first mount fails once with an executable-not-found error and succeeds on kubelet's retry, and an expansion grows the ZVOL but not the filesystem [<a href='#ref-7'>7</a>]. Upstream packaged both in v1.1.0 [<a href='#ref-10'>10</a>]. The check is that both resize tools exist in the container that performs the mount, since a tool in a sidecar does not help. The false pass is a tool present in the controller image only. resize2fs can grow a mounted ext3 or ext4 filesystem [<a href='#ref-15'>15</a>], so test expansion on a mounted claim. Back out by rolling the node daemon set to its previous image.</p>
+
+      <h3>6.6 Migrating one stateful workload</h3>
+      <p>Create the destination claim beside the running one and leave it unmounted. Set the source volume's reclaim policy to Retain so that deleting the old claim later does not destroy the data. Then do the same for the new volume before you trust it with anything. The upstream example class uses Delete, which means that removing the claim, by hand or because a GitOps tool prunes it, also removes the ZVOL and everything on it. Next, pause the reconciler that manages the workload, since otherwise it will notice that the replica count has changed and start the workload again in the middle of your copy. Scale the workload to zero, because a ReadWriteOnce volume cannot attach to a second node while the first holds it, and use a Recreate strategy so a rollout does not need two attachments at once [<a href='#ref-13'>13</a>]. Run one Job that mounts both claims and copies the tree, then verify by comparing contents or checksums, not totals. The homelab's world copy differed from its source by 16,384 bytes, which it attributed to filesystem metadata, and its verify pass reported zero changes. Only after verification should the workload's claim name change, followed by resuming the reconciler. Then search every CronJob and Job template for the old claim name, not only the Deployment. The homelab missed this, and its backups archived the retired volume for six weeks while every run succeeded. The check is a new backup archive whose world files carry modification times within minutes of the test run. A green Job status cannot show a stale archive. Back out by restoring the old claim name and resuming the reconciler, and keep the old volume until every backup has been checked against it.</p>
+
+      <h3>6.7 Affinity for jobs that read a live volume</h3>
+      <p>A ReadWriteOnce volume can be mounted read-write by a single node [<a href='#ref-1'>1</a>], and a read-only mount inside a pod does not change which node may attach it [<a href='#ref-2'>2</a>]. A backup Job therefore needs a required pod affinity to the workload's pod, because a preferred rule can leave the Job on another node stuck on a Multi-Attach error [<a href='#ref-12'>12</a>]. In the homelab the affinity exposed the stale claim: the old volume was pinned to a different node, the scheduler could not satisfy both constraints, and the Job went Pending. A Pending required-affinity Job is therefore a sign of claim mismatch. The check is that the Job reaches Succeeded on the workload's node. The false pass is a Job that succeeds while mounting the wrong claim, which only the content check in 6.6 can catch.</p>
+
+      <h3>6.8 Safe stopping points</h3>
+      <p>Stop before any step that deletes data, changes a reclaim policy on the only copy, or changes a node's kubelet configuration while a workload depends on it. Safe points are after a verification passes and before any deletion. Keep the source volume at Retain through the rollback window, and avoid driver upgrades while a workload sits between two claims.</p>
+
+      <h3>6.9 Suggested extensions</h3>
+      <p>A reader with a second cluster could measure local and iSCSI volumes under one benchmark and run length, since this paper took no performance measurements. Restart time for a single-replica workload on iSCSI, with a deliberate node drain, is worth recording. Sparse and thick reservations for the same size, tracked against pool free space over a month, would show whether thin over-commit becomes a concern. Finally, check the kubelet registration path on your K3s version against the upstream README table.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The most useful outcome was not the speed or capacity of the new volumes. It was a changed definition of done. A migration is complete when each consumer of the old claim is found and each new consumer reads the new data, not when the workload's pod is Running. The backup failure proves this: every success signal in the system was true, and the archive was wrong.</p>
+      <p>The second lesson concerns verification layers. The driver's controller was healthy from the first minute, and the PVCs bound. The first smoke test checked only that far, so it missed the registration failure on the nodes. The backup had the same blind spot one layer up. GNU tar's exit status can report a fatal error, or files that changed during archiving [<a href='#ref-4'>4</a>], but no exit status can say that it was pointed at the wrong volume. A mount from a pod on each node is the test that matters, and the cheapest version of it is a one-pod claim per node.</p>
+      <p>The third lesson concerns documentation. The upstream README matches the driver's assumptions but gave a kubelet path that did not match this K3s install, and it omits two parameters the code reads. Both gaps surfaced only when the node's state was read directly.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <ul class='points'>
+        <li>One homelab, one appliance, one pool, and one cutover per workload. The numbers describe that run, not a population.</li>
+        <li>No I/O benchmark, latency measurement, or throughput comparison was taken before or after the cutover. Performance claims are absent by design.</li>
+        <li>Byte totals and verify passes come from commit messages written at the time. They were not re-run for this paper.</li>
+        <li>The backup window is counted from dates, not from per-run logs. The actual run count was not checked individually.</li>
+        <li>A single-replica workload on a single RWO volume has no failover. Node loss or an appliance problem stops the workload. The migration did not change that.</li>
+        <li>Six driver releases followed v1.0.3 (v1.1.0 through v1.4.0) [<a href='#ref-9'>9</a>]. The configuration described here is the May 2026 state, and later releases were not tested against this design.</li>
+      </ul>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>Two stateful workloads moved from node-local disk to dynamically provisioned iSCSI volumes on a ZFS appliance, using an open-source CSI driver and an ordered, reversible cutover. The copies verified with zero differences, and one volume released about 543 GiB of reservation. The failures were configuration assumptions that looked correct until a mount, a registration check, or a restore tested them. The most important failure was a backup that kept archiving a retired volume and reported success each night. The practical rule is that a migration is not finished until every reader of the old data has moved and the newest backup has been opened and inspected.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Kubernetes Authors, <em>Persistent Volumes</em>, Kubernetes documentation. <a href='https://kubernetes.io/docs/concepts/storage/persistent-volumes/'>https://kubernetes.io/docs/concepts/storage/persistent-volumes/</a></li>
+        <li id='ref-2'>Container Storage Interface Authors, <em>Container Storage Interface (CSI) Specification</em>. <a href='https://github.com/container-storage-interface/spec/blob/master/spec.md'>https://github.com/container-storage-interface/spec/blob/master/spec.md</a></li>
+        <li id='ref-3'>OpenZFS, <em>zfs-create(8)</em>, OpenZFS documentation. <a href='https://openzfs.github.io/openzfs-docs/man/master/8/zfs-create.8.html'>https://openzfs.github.io/openzfs-docs/man/master/8/zfs-create.8.html</a></li>
+        <li id='ref-4'>Free Software Foundation, <em>GNU tar Manual, Synopsis</em>. <a href='https://www.gnu.org/software/tar/manual/html_node/Synopsis.html'>https://www.gnu.org/software/tar/manual/html_node/Synopsis.html</a></li>
+        <li id='ref-5'>Alpine Linux, <em>e2fsprogs-extra</em> package for v3.19, x86_64. <a href='https://pkgs.alpinelinux.org/package/v3.19/main/x86_64/e2fsprogs-extra'>https://pkgs.alpinelinux.org/package/v3.19/main/x86_64/e2fsprogs-extra</a></li>
+        <li id='ref-6'>Alpine Linux, <em>e2fsprogs</em> package for v3.19, x86_64. <a href='https://pkgs.alpinelinux.org/package/v3.19/main/x86_64/e2fsprogs'>https://pkgs.alpinelinux.org/package/v3.19/main/x86_64/e2fsprogs</a></li>
+        <li id='ref-7'>truenas/truenas-csi, issue 25, <em>Dockerfile: apk add e2fsprogs xfsprogs does not include resize2fs or xfs_growfs</em>. <a href='https://github.com/truenas/truenas-csi/issues/25'>https://github.com/truenas/truenas-csi/issues/25</a></li>
+        <li id='ref-8'>truenas/truenas-csi, pull request 26, <em>Install e2fsprogs-extra and xfsprogs-extra</em>. <a href='https://github.com/truenas/truenas-csi/pull/26'>https://github.com/truenas/truenas-csi/pull/26</a></li>
+        <li id='ref-9'>TrueNAS, <em>truenas-csi README and driver source, v1.1.0</em> (README, configuration tables, kubelet path table, <code>pkg/driver/controller.go</code>). <a href='https://github.com/truenas/truenas-csi'>https://github.com/truenas/truenas-csi</a></li>
+        <li id='ref-10'>TrueNAS, <em>examples/storageclass-iscsi.yaml</em> and <em>Dockerfile</em>, truenas-csi v1.1.0. <a href='https://github.com/truenas/truenas-csi/tree/v1.1.0'>https://github.com/truenas/truenas-csi/tree/v1.1.0</a></li>
+        <li id='ref-11'>TrueNAS, <em>deploy/truenas-csi-driver.yaml</em>, truenas-csi v1.1.0. <a href='https://github.com/truenas/truenas-csi/blob/v1.1.0/deploy/truenas-csi-driver.yaml'>https://github.com/truenas/truenas-csi/blob/v1.1.0/deploy/truenas-csi-driver.yaml</a></li>
+        <li id='ref-12'>Kubernetes Authors, <em>Assigning Pods to Nodes</em>, Kubernetes documentation. <a href='https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/'>https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/</a></li>
+        <li id='ref-13'>Kubernetes Authors, <em>Deployments</em>, Kubernetes documentation. <a href='https://kubernetes.io/docs/concepts/workloads/controllers/deployment/'>https://kubernetes.io/docs/concepts/workloads/controllers/deployment/</a></li>
+        <li id='ref-14'>IETF, <em>Internet Small Computer System Interface (iSCSI)</em>, RFC 7143. <a href='https://www.rfc-editor.org/rfc/rfc7143'>https://www.rfc-editor.org/rfc/rfc7143</a></li>
+        <li id='ref-15'>Linux man-pages project, <em>resize2fs(8)</em>. <a href='https://man7.org/linux/man-pages/man8/resize2fs.8.html'>https://man7.org/linux/man-pages/man8/resize2fs.8.html</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>

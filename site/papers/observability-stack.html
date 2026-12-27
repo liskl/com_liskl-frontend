@@ -1,0 +1,205 @@
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" /><!-- Bootstrap CSS -->
+  <!-- <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" /> -->
+  <link rel="stylesheet" href="/assets/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" />
+  <title>Building a Metrics, Logs, Traces and Profiles Stack for a Three-Node Homelab | Loren Lisk</title>
+  <link rel='openid2.provider' href='https://www.google.com/accounts/o8/ud?source=profiles' />
+  <link rel='openid2.local_id' href='http://www.google.com/profiles/loren.lisk09' />
+  <link rel='shortcut icon' href='/favicon.ico' />
+  <link rel='stylesheet' href='/assets/css/main.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/recommend.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/print.css' media='print' type="text/css" />
+  <script data-ad-client="ca-pub-3132001591962373" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+</head>
+
+<body>
+<!-- title: Building a Metrics, Logs, Traces and Profiles Stack for a Three-Node Homelab -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 1 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Building a Metrics, Logs, Traces and Profiles Stack for a Three-Node Homelab</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed January 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A three-node K3s cluster at home has the same observability problem as a production fleet at a smaller budget: metrics, logs, traces and profiles must be collected, stored and read in one place. This paper describes the stack built in January 2026: OpenTelemetry collectors in front of Prometheus, Loki, Tempo and Pyroscope, read through Grafana. The central idea is that applications should have one place to send their telemetry, a gateway collector, and that the costs that matter at this scale are series cardinality and duplicate scrape paths rather than storage engines. The measurements come from one cluster over about a year. A duplicated scrape result accounted for a fifth of active Prometheus series, and one relabel rule removed it (501,938 to 398,540). January sizing, driven by a recommender, moved one profiler's CPU limit by a factor of ten in under three weeks. The main limitation is that this is a single run in a single homelab. Section 6 explains how to rebuild the path and which checks separate a working stage from a false pass.</p>
+        <p class='keywords'><strong>Keywords:</strong> OpenTelemetry, Prometheus, series cardinality, Tempo, Loki, Pyroscope, eBPF profiling, Kubernetes</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>A homelab has one operator and a few services, so the question is not whether a monitoring stack is needed but whether it can be trusted. When a dashboard shows a plausible number, nobody checks it. When a trace is missing, nobody knows whether the service stopped emitting or the pipeline dropped the data. The problem worth solving at home scale is the same as at work: make every signal traceable to one path, and make the failures visible.</p>
+      <p>The hypothesis was that if every application sends its metrics, logs and traces to one gateway collector, and every scrape target has exactly one owner, the stack stays understandable on three small nodes, and the expensive mistakes can be found with queries against the stores themselves. The hypothesis was tested in the first month and again over the following eleven months, while the scrape targets grew past one hundred (the collector reported 127 targets up in December).</p>
+      
+      <h2 id='background'>2. Background</h2>
+      <p>Four signals need four stores, and each has a different cost model. Metrics are numeric samples keyed by a name and a label set. Prometheus holds the newest samples in an in-memory head block and protects them with a write-ahead log <a href='#ref-2'>[2]</a>, so its memory follows the number of series it holds. Loki's cost follows the number of distinct label combinations, or streams <a href='#ref-8'>[8]</a>. Tempo stores traces in blocks with their own compaction and retention settings, which the lab set to a 24-hour block retention.</p>
+      <p>Applications reach these stores in two ways. Push is preferred: the application sends OpenTelemetry Protocol (OTLP) data to a collector, whose defaults are HTTP with protobuf payloads on port 4318, or gRPC on 4317 <a href='#ref-6'>[6]</a>.</p>
+      <p>Two platform facts matter. K3s runs its control plane with an embedded datastore on the server node, and its documentation says that servers and agents both run the kubelet, container runtime and CNI <a href='#ref-14'>[14]</a>. Second, Kubernetes CPU limits are enforced by the Linux CFS bandwidth controller. In cgroup v2, <code>cpu.max</code> lets a group consume up to a quota in each period, and a group that exhausts its quota is throttled until the next period <a href='#ref-9'>[9]</a>. The default period is 100 ms, so a 100 millicore limit allows 10 ms of CPU per period.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>Two collectors run under the OpenTelemetry Operator. A DaemonSet collector on each node reads container log files, so logs are captured without changing applications. A gateway collector, a single Deployment, receives OTLP from applications and from the DaemonSet, runs a fixed list of scrape jobs, and exports to Prometheus, Loki and Tempo (Figure 1). Two paths do not pass through it. Prometheus discovers and scrapes annotated pods and Services itself, and the eBPF profiler on each node sends its profiles straight to Pyroscope. A collector is a pipeline of receivers, processors and exporters <a href='#ref-7'>[7]</a>. Metrics leave by Prometheus remote write, which the server accepts only when its remote-write receiver is enabled <a href='#ref-3'>[3]</a>. Logs leave over OTLP HTTP to Loki and traces over OTLP gRPC to Tempo. Tempo's metrics generator writes span-derived series into Prometheus <a href='#ref-1'>[1]</a>. Grafana reads all four stores as provisioned data sources with explicit identifiers <a href='#ref-13'>[13]</a>.</p>
+      <figure>
+        <svg viewBox='0 0 760 370' role='img' aria-label='Applications, container logs and scrape targets reach Prometheus, Loki and Tempo through the gateway collector, while the eBPF profiler writes to Pyroscope directly'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='10' y='20' width='170' height='50' rx='4'/>
+          <text x='95' y='50' text-anchor='middle'>Applications (OTLP)</text>
+          <rect class='box' x='10' y='120' width='170' height='50' rx='4'/>
+          <text x='95' y='150' text-anchor='middle'>Container log files</text>
+          <rect class='box' x='10' y='220' width='170' height='50' rx='4'/>
+          <text x='95' y='250' text-anchor='middle'>/metrics endpoints</text>
+          <rect class='box accent' x='230' y='120' width='170' height='50' rx='4'/>
+          <text x='315' y='150' text-anchor='middle'>DaemonSet collector</text>
+          <rect class='box accent' x='450' y='60' width='170' height='150' rx='4'/>
+          <text x='535' y='125' text-anchor='middle'>Gateway collector</text>
+          <text x='535' y='150' text-anchor='middle' class='muted'>one address for apps</text>
+          <rect class='box' x='650' y='10' width='100' height='50' rx='4'/>
+          <text x='700' y='40' text-anchor='middle'>Prometheus</text>
+          <rect class='box' x='650' y='85' width='100' height='50' rx='4'/>
+          <text x='700' y='115' text-anchor='middle'>Loki</text>
+          <rect class='box' x='650' y='160' width='100' height='50' rx='4'/>
+          <text x='700' y='190' text-anchor='middle'>Tempo</text>
+          <rect class='box' x='650' y='235' width='100' height='50' rx='4'/>
+          <text x='700' y='265' text-anchor='middle'>Pyroscope</text>
+          <path class='line' d='M180 45H220V110H450' marker-end='url(#arrow)'/>
+          <path class='line' d='M180 145H230' marker-end='url(#arrow)'/>
+          <path class='line' d='M180 245H220V180H450' marker-end='url(#arrow)'/>
+          <path class='line' d='M400 145H450' marker-end='url(#arrow)'/>
+          <path class='line' d='M620 75H635V35H650' marker-end='url(#arrow)'/>
+          <path class='line' d='M620 110H650' marker-end='url(#arrow)'/>
+          <path class='line' d='M620 150H635V185H650' marker-end='url(#arrow)'/>
+          <rect class='box accent' x='10' y='305' width='170' height='50' rx='4'/>
+          <text x='95' y='335' text-anchor='middle'>eBPF profiler</text>
+          <path class='line' d='M180 330H700V285' marker-end='url(#arrow)'/>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> Signals reach the gateway collector from applications directly, from the DaemonSet collector, and from its own scrape jobs. The eBPF profiler writes to Pyroscope directly. Prometheus's own discovery scrapes and Tempo's derived metrics are left out for clarity.</figcaption>
+      </figure>
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The stack came up in a fixed order: stores, then the gateway, then applications, then Grafana. Stores first avoids a window in which applications send into destinations that do not exist yet, and Grafana last means the first dashboards are never empty because of a misconfigured data source. The gateway's metrics pipeline ran a memory limiter, a resource processor that sets the cluster name, a batch processor and the remote-write exporter, in that order.</p>
+      <h3>4.1 Two scrape paths for one target</h3>
+      <p>The first trap was built in on day one. The gateway had static scrape jobs for kube-state-metrics and node-exporter, and Prometheus had discovery jobs that scrape any pod or Service carrying the scrape annotation. Nothing stopped a target from being in both. Eleven months later, a sum over running pods from kube-state-metrics returned 22 for a namespace with 11 pods, because every series existed under both jobs. Node-exporter showed 768 series through discovery and 256 through the static job, which pointed at a Service name and so landed on a different node on each scrape. The fix was a rule: one scrape path per target. The check that finds this is a count of series per job, because the dashboards still rendered plausible numbers.</p>
+      <h3>4.2 Cardinality and where to drop series</h3>
+      <p>In the first audit of the Prometheus store, the largest family was not an application. K3s runs the API server and the kubelet in one server process with one metrics registry (an observation from this cluster, not a documented guarantee). The kubelet scrape of the server node therefore returned the full API server and etcd set, which the API server job already scraped. That was 106,129 series, carrying node labels. A <code>metric_relabel_configs</code> rule drops samples after scraping and before storage <a href='#ref-4'>[4]</a>, which is the right place because the scrape itself is still wanted. Active series fell from 501,938 to 398,540, while the API server's own series and the kubelet's own metrics were unchanged.</p>
+      <p>The second trap came from an application. A Knative broker emitted one dispatch histogram series per CloudEvent subject, and the subject was a per-import identifier. One broker produced 226 series for about eighteen distinct type and status pairs. The fix aggregated away the unbounded labels with an explicit keep list. This follows the Loki guidance that unbounded values never belong in a label <a href='#ref-8'>[8]</a>, which applies equally to Prometheus. A test pushed three histogram datapoints that differed only in subject, and Prometheus stored one series with a count of three.</p>
+      <h3>4.3 Limits, throttling and what a recommender sees</h3>
+      <p>January sizing used a Vertical Pod Autoscaler in recommendation-only mode, and its output was copied into manifests by hand. The eBPF profiler's CPU limit moved from 1000 to 100 millicores on January 23 and was removed in August. Prometheus's CPU limit moved from 100 to 1000 millicores three days later. None of these moves was based on a measured throttle rate. The August audit measured throttling per container: node-exporter was throttled in 61 percent of periods, the VPA recommender in 40 percent, and the profiler in 45 percent. The profiler figure had been hidden for months, because the audit grouped by container name and two containers in different pods were both called alloy.</p>
+      <p>The same mechanism explains a throughput problem on the ingress proxy, which was also sized from the recommender. With a 100 millicore limit and a 100 ms period, the proxy had 10 ms of CPU per period for TLS termination. A 256 MB upload through the object store ran at about 5 MB/s. With the limit removed, the same transfer ran at 90.7 MB/s, against a direct baseline of 80 MB/s.</p>
+      <h3>4.4 Silent failures in the traces path</h3>
+      <p>Tempo's service-graphs processor stores a bounded number of edges, set by <code>max_items</code>, documented with a default of 10,000 <a href='#ref-1'>[1]</a>. In the first days of January, Tempo logged warnings about dropped spans roughly every ten seconds, between 45 and 728 spans each time. Raising the limit to 20,000 stopped them. The reference does not describe overflow, so the log line was the only evidence. No post-fix count was recorded, so the paper cannot say how many spans the old limit would have lost under sustained load.</p>
+      <p>CoreDNS tracing failed silently in a different way. It had been added with a hostPort and an init container that wrote the host address into the Corefile. A K3s upgrade rewrote the addon, and tracing stopped with no alert, because nothing measured the absence of spans. Restoring it through the supported override ConfigMap, which K3s imports at startup, brought spans back within seconds of a restart.</p>
+      <h3>4.5 Protocol mismatches and profiling</h3>
+      <p>Exporter misconfiguration is silent. The first Java injection pointed its Instrumentation resource at the gRPC port, although the operator's documented Java default is HTTP with protobuf <a href='#ref-12'>[12]</a>, and the agent exported nothing. The working resource pointed at the HTTP port.</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>Table 1 gives the before and after numbers for the one cardinality change measured end to end. Table 2 gives duplicate-scrape counts found after eleven months of operation. Both are single runs on one cluster, and the conditions are stated with each.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Prometheus active series before and after the kubelet relabel rule, one run, 12 August 2026. Active series counts series with a sample in the last five minutes.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Before</th><th class='num'>After</th></tr></thead>
+          <tbody>
+            <tr><td>Active series, all jobs</td><td class='num'>501,938</td><td class='num'>398,540</td></tr>
+            <tr><td>Duplicate API server and etcd series via kubelet job</td><td class='num'>106,129</td><td class='num'>dropped</td></tr>
+            <tr><td>API server job series (unchanged)</td><td class='num'>105,933</td><td class='num'>105,933</td></tr>
+            <tr><td>Scrape failures</td><td class='num'>not recorded</td><td class='num'>0</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 2.</strong> Series for the same target under two scrape paths, found 27 November and 24 December 2026 and fixed on 25 December 2026. Counts are as measured before the fix; after the fix each target had one path.</caption>
+          <thead><tr><th>Target and family</th><th class='num'>Discovery path</th><th class='num'>Gateway static path</th></tr></thead>
+          <tbody>
+            <tr><td>kube-state-metrics, kube_* (11 running pods, summed)</td><td class='num'>11</td><td class='num'>11</td></tr>
+            <tr><td>node-exporter, node_* (three nodes)</td><td class='num'>768</td><td class='num'>256 (one random node per scrape)</td></tr>
+            <tr><td>cert-manager, certmanager_*</td><td class='num'>576</td><td class='num'>576</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The January Prometheus and Tempo figures are not measurements. The January commits record configuration values and VPA targets, not head-series counts. The first recorded head-series figure is 515,936, on 16 May 2026. By then Prometheus had been OOM-killed 18 times in 12 days, with its limit below the recommender's own target. Raising the request to 2 GiB and the limit to 3 GiB stopped the restarts, and the pod then used 1570 MiB, about half the new limit. That is one pod observed at one point, not a long-run result.</p>
+      
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p>This section explains how to rebuild the path in the order the lab built it and what to check at each stage. It contains no commands or configuration blocks. Field names and defaults change between releases, so read them from the reference for the version you install. The lab's configuration is private, and nothing here copies it. The section is distilled from one cluster and has not been rehearsed as a standalone procedure, so try it on something disposable first. The data at risk is the telemetry already in the stores, which goes when a volume is deleted.</p>
+      <h3>6.1 Prerequisites and the smallest setup</h3>
+      <p>The lab ran on three small nodes with persistent volumes from one storage class. Its exact hardware is not recorded here, so measure your own before sizing anything. The software as deployed in January 2026 was K3s, the OpenTelemetry Operator 0.141.0 with Collector 0.115.0 (contrib), Prometheus 3.8.1, Loki 3.6.3 in monolithic mode, Tempo 2.9.0, Pyroscope 1.17.0, Grafana 12.3.1 and Grafana Alloy 1.12.1. Later releases changed several of these, and this guide does not cover them.</p>
+      <p>The smallest setup that should still work is one node running Prometheus, Loki with a filesystem store, Tempo with a local store, Grafana and one gateway collector. That setup is untested: the lab never ran it alone. Leave out Pyroscope and the eBPF profiler until the other signals are verified, because the profiler is privileged and depends on kernel support.</p>
+      <h3>6.2 Start the stores first</h3>
+      <p>Bring up each store with a persistent volume and an explicit retention. For Prometheus that means a retention time and the remote-write receiver flag, which the command-line reference describes as enabling an API endpoint for remote write requests, off by default <a href='#ref-3'>[3]</a>. Retention defaults to fifteen days when neither time nor size retention is set <a href='#ref-2'>[2]</a><a href='#ref-3'>[3]</a>, so a reader who changes nothing gets half the lab's history. The head block lives in memory and the write-ahead log protects it <a href='#ref-2'>[2]</a>, so the memory limit and the volume both matter from the first write.</p>
+      <p>The check is that each store reports ready, and that a sample written by a test client survives a pod restart. A false pass is a store that is ready on an ephemeral volume, which loses everything at the first reschedule. To back out, scale the store to zero. Deleting a volume removes its history, so snapshot it first.</p>
+      <h3>6.3 The gateway as the one address for applications</h3>
+      <p>The gateway is a collector Deployment with an OTLP receiver on both ports, a Prometheus receiver for its static scrape jobs, and three exporters: remote write for metrics, OTLP to Tempo, and OTLP HTTP to Loki's OTLP path. The remote-write specification lets the receiver accept any path, and requires the sender to supply it <a href='#ref-5'>[5]</a>. The path is therefore a contract between the collector and Prometheus, and the first check below proves that it matches.</p>
+      <p>Order on the metrics pipeline matters for cost. A memory limiter before the batch processor refuses an overload before it is buffered, so a burst of OTLP traffic cannot turn into memory growth in the gateway. The protocol default decides whether this stage works at all. The OTLP specification defaults to HTTP with protobuf and to ports 4318 and 4317 <a href='#ref-6'>[6]</a>, so a client pointed at the wrong port sends into nothing. The check is one span and one log line from a known source, confirmed in each store under the expected service name. A false pass is a gateway reporting Ready with no exporter errors while the application sends to the wrong port. To back out, stop the gateway: applications buffer briefly and then drop, which loses data in flight but not data already stored.</p>
+      <h3>6.4 Give every target one scrape path</h3>
+      <p>This is the step the lab got wrong first. A pod or Service annotated for scraping is picked up by Prometheus's discovery jobs. A static job in the gateway scrapes the same target. Both paths store every series, and the copies can carry different labels. The rule is one path per target: annotated targets are left to discovery, and the gateway lists only what discovery cannot reach.</p>
+      <p>The check is a count, not a dashboard. Choose a metric family served by a known set of pods and count it grouped by job. A correct stack shows one job, and the sum should match the number kubectl reports. A false pass is a dashboard that looks right while every value is doubled, which is easy to miss in ratios. Remove the static job rather than filtering duplicates in Prometheus, because a filter hides a configuration that will drift again.</p>
+      <h3>6.5 Cardinality control and the relabel rule</h3>
+      <p>Prometheus applies metric relabeling after a scrape and before storage, and the sample limit is checked after that step <a href='#ref-4'>[4]</a>. A drop rule therefore prevents storage without stopping the scrape. Before writing one, count series per metric name and per job, and check whether any dashboard or alert queries the family. A dropped family that is still needed shows as No data, and that is the first failure you will see.</p>
+      <p>The head-series gauge does not fall at once after a drop, because series that stop receiving samples remain in the head block until it is truncated. The lab saw a lag of about two hours. Compare instead the count of series with a sample in the last five minutes, measured now and an hour earlier; the before and after values in Table 1 use that measure. A false pass is a gauge that has not moved yet, and a false fail is a gauge read too early. To back out, remove the rule and wait for the next scrape.</p>
+      <h3>6.6 Tempo's metrics generator and span drops</h3>
+      <p>Tempo can derive metrics from traces and write them to Prometheus, which is how the lab built service graphs. Its generator has storage settings that take remote-write endpoints, and processors for span metrics and service graphs with their own dimensions. The service-graphs processor is bounded by <code>max_items</code>, documented with a default of 10,000 <a href='#ref-1'>[1]</a>. To test it, generate traffic above the default and search Tempo's logs for dropped spans. A false pass is an empty log produced by a load that never reached the limit. A second false pass is traces in Tempo with no generated series in Prometheus, which means the generator's write is failing while trace storage works. The lab also named a local-blocks processor; the reference page did not list that name, so confirm it for your version. To back out, lower the limit or disable the processors, which removes derived metrics and leaves stored traces intact.</p>
+      <h3>6.7 Grafana data sources with explicit identifiers</h3>
+      <p>Grafana data sources are provisioned from files, each with a name, a type, a URL and a UID <a href='#ref-13'>[13]</a>. Set the UID explicitly for every store, because dashboards and cross-links refer to data sources by UID, and a generated value is one more thing that can change. Verify each source with its test function, then follow a trace to its logs. A false pass is a healthy source that returns nothing because the time range or the label does not match what the collector sends, so test with a window you know contains data.</p>
+      <h3>6.8 Java injection and its protocol</h3>
+      <p>The operator can inject the Java agent through an annotation that names an Instrumentation resource, and the resource's exporter endpoint says where the agent sends data <a href='#ref-12'>[12]</a>. The Java default is HTTP with protobuf, so the endpoint must be the gateway's HTTP port. The resource also carries a sampler; the lab used a parent-based trace ratio sampler at 0.25. The resource's apiVersion changes between operator releases, so check it with the cluster's API resources first. The check is to restart one annotated workload, make a request, and find a trace under its service name. A false pass is a trace under a name with a namespace prefix, because injection adds the namespace to the job label, and dashboards must expect that form. To back out, remove the annotation and restart the workload.</p>
+      <h3>6.9 The eBPF profiler, last</h3>
+      <p>Add continuous profiling after the other signals are verified. The profiler samples the running pods on its node at 19 samples per second, collecting every 15 seconds by default <a href='#ref-10'>[10]</a>, and a write component forwards the profiles to Pyroscope <a href='#ref-11'>[11]</a>. It runs privileged as a DaemonSet, so its CPU limit needs a decision. The lab set a 100 millicore limit and later removed it after a throttle audit. At the default 100 ms period, that limit allows 10 ms of CPU per period <a href='#ref-9'>[9]</a>, which a busy node's profiler can exhaust. The check is that profiles appear for pods on every node, because one node's flame graphs look fine while the rest are empty. To back out, delete the DaemonSet. Do not cordon nodes to do it, since cordoning moves other workloads.</p>
+      <h3>6.10 Where checks belong, and what to try next</h3>
+      <p>A check means something only where it runs. The remote-write check follows gateway start, the scrape count follows every new job, the drop check follows every relabel change, and the trace check follows every exporter change. Readers could measure the Tempo drop count at two <code>max_items</code> values under identical load, measure the head-series lag on their own Prometheus version, compare per-container throttle ratios with recommender targets, and find the series count at which a single-node Prometheus needs more memory. The lab has two observations for the last one.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The difficult work was in the checks showing that each piece does what it claims. Duplicate scraping, unbounded labels and throttled profilers passed every visual check, and each was found by counting, by grouping correctly, or by reading a log line that nobody had been asked to watch.</p>
+      <p>Sizing is the second lesson. A recommender answers the question of what a workload used at idle. It is a poor source for limits on data-path components, which are throttled exactly when they are busy. The lab moved from recommendation-driven limits to measured throttle ratios, and that is the most transferable practice here.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <p>This is one homelab cluster observed over about a year. The numbers come from single runs, and the before and after figures were not repeated under varied load. The load generator's throughput gain was an expectation, not a measurement. Several statements are observations rather than documented behaviour: the shared process and registry in the K3s server, the head-series lag, and the Tempo drop behaviour, which the reference does not describe. The Loki OTLP path was confirmed only by the lab's own writes.</p>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>A single gateway in front of four stores is workable on three small nodes, and it made the stack's failures searchable. The costs that dominated were duplicate scrape paths and unbounded labels, and both are caught by counting series per job and per label value. Limits derived from an idle recommender can throttle the components that carry the data. Reproducing the work means building the path in order, proving each stage with a count rather than a dashboard, and measuring throttling per container before changing any limit.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Grafana Labs, <em>Tempo configuration reference</em>, metrics_generator and service_graphs. <a href='https://grafana.com/docs/tempo/latest/configuration/'>https://grafana.com/docs/tempo/latest/configuration/</a></li>
+        <li id='ref-2'>Prometheus Authors, <em>Storage</em>, Prometheus documentation. <a href='https://prometheus.io/docs/prometheus/latest/storage/'>https://prometheus.io/docs/prometheus/latest/storage/</a></li>
+        <li id='ref-3'>Prometheus Authors, <em>Command-line flags</em>, including --web.enable-remote-write-receiver. <a href='https://prometheus.io/docs/prometheus/latest/command-line/prometheus/'>https://prometheus.io/docs/prometheus/latest/command-line/prometheus/</a></li>
+        <li id='ref-4'>Prometheus Authors, <em>Configuration</em>, metric_relabel_configs and sample limits. <a href='https://prometheus.io/docs/prometheus/latest/configuration/configuration/'>https://prometheus.io/docs/prometheus/latest/configuration/configuration/</a></li>
+        <li id='ref-5'>Prometheus Authors, <em>Remote write specification</em>. <a href='https://prometheus.io/docs/specs/prw/remote_write_spec/'>https://prometheus.io/docs/specs/prw/remote_write_spec/</a></li>
+        <li id='ref-6'>OpenTelemetry Authors, <em>OTLP Exporter Configuration</em>, protocol and endpoint defaults. <a href='https://opentelemetry.io/docs/specs/otel/protocol/exporter/'>https://opentelemetry.io/docs/specs/otel/protocol/exporter/</a></li>
+        <li id='ref-7'>OpenTelemetry Authors, <em>Collector architecture</em>, receivers, processors and exporters. <a href='https://opentelemetry.io/docs/collector/architecture/'>https://opentelemetry.io/docs/collector/architecture/</a></li>
+        <li id='ref-8'>Grafana Labs, <em>Loki label best practices</em>. <a href='https://grafana.com/docs/loki/latest/get-started/labels/bp-labels/'>https://grafana.com/docs/loki/latest/get-started/labels/bp-labels/</a></li>
+        <li id='ref-9'>Linux kernel documentation, <em>Control Group v2</em>, cpu controller and cpu.max. <a href='https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html'>https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html</a></li>
+        <li id='ref-10'>Grafana Labs, <em>pyroscope.ebpf</em>, Grafana Alloy reference. <a href='https://grafana.com/docs/alloy/latest/reference/components/pyroscope/pyroscope.ebpf/'>https://grafana.com/docs/alloy/latest/reference/components/pyroscope/pyroscope.ebpf/</a></li>
+        <li id='ref-11'>Grafana Labs, <em>pyroscope.write</em>, Grafana Alloy reference. <a href='https://grafana.com/docs/alloy/latest/reference/components/pyroscope/pyroscope.write/'>https://grafana.com/docs/alloy/latest/reference/components/pyroscope/pyroscope.write/</a></li>
+        <li id='ref-12'>OpenTelemetry Authors, <em>Automatic instrumentation with the OpenTelemetry Operator</em>, Java. <a href='https://opentelemetry.io/docs/platforms/kubernetes/operator/automatic/'>https://opentelemetry.io/docs/platforms/kubernetes/operator/automatic/</a></li>
+        <li id='ref-13'>Grafana Labs, <em>Provision Grafana</em>, data sources. <a href='https://grafana.com/docs/grafana/latest/administration/provisioning/#data-sources'>https://grafana.com/docs/grafana/latest/administration/provisioning/#data-sources</a></li>
+        <li id='ref-14'>SUSE and K3s Authors, <em>K3s architecture</em>. <a href='https://docs.k3s.io/architecture'>https://docs.k3s.io/architecture</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>
+
+  <br />
+
+  <div id="fade" class="black_overlay"></div><!-- Optional JavaScript -->
+  <!-- jQuery first, then Popper.js, then Bootstrap JS -->
+  <script src="https://code.jquery.com/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous" type="text/javascript"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.14.7/umd/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous" type="text/javascript"></script>
+  <!-- <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script> -->
+  <!--
+      <script src="/assets/js/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous"></script>
+      <script src="/assets/js/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous"></script>
+    -->
+  <script src="/assets/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script>
+</body>
+
+</html>

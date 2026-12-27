@@ -1,0 +1,172 @@
+<!-- title: Moving a Static Site from a CDN to a Home Cluster -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 5 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Moving a Static Site from a CDN to a Home Cluster</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed May 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A static website is the simplest workload a web platform serves, so moving one should show the real cost of leaving a content delivery network (CDN). The public site behind liskl.com was a folder of HTML copied to an AWS S3 bucket on each master commit and served through a CloudFront distribution. In May 2026 it moved to a three-node K3s cluster. The site is now an nginx image behind a Kubernetes Gateway with one listener per hostname, certificates from Let's Encrypt through cert-manager, and Flux image automation that rolls out each new release tag. The route was proven from inside the network first, then the public names were moved, and certificates were issued from the staging environment before production. Measured from inside the home network, which is not visitor latency, a request for the www name returned in a median of 11.2 ms over 14 new connections. The main cost is the edge: the cluster has no multi-location serving, no edge cache and no managed failover, and this paper does not measure what those cost visitors. The steps and checks needed to repeat the move are given in section 6.</p>
+        <p class='keywords'><strong>Keywords:</strong> Gateway API, cert-manager, Let's Encrypt, static hosting, CDN migration, Flux image automation, K3s</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>The question is whether a personal website can leave a managed CDN for hardware in a house without the URLs, certificates or publish workflow getting worse for the reader. A static site has no database, no sessions and no server-side state, so the content is not the hard part. The hypothesis tested here is that the work sits in the edge: the hostnames, the certificate lifecycle, the routing that decides which certificate answers which name, and the path from a commit to a running pod. A CDN and a bucket hide all four. A cluster exposes them as objects that can be written down, reviewed and checked.</p>
+      <p>The central idea fits in one sentence: a static site on a cluster is an immutable image in a Deployment, reached through one gateway listener per hostname, with each listener's certificate issued by an ACME certificate authority, and every piece declared in git so that a request which bypasses DNS can prove each part.</p>
+      <p>A reader who follows the steps in section 6 ends with the same shape: a site served from a home cluster, two hostnames on separate listeners, certificates proven on staging before production, DNS changed only after the route works, a release pipeline that publishes tagged images, and the old cloud credentials removed after nothing refers to them.</p>
+
+      <h2 id='introduction'>2. Background</h2>
+      <p>The site had three parts before the move. The content was static HTML in a repository, with no build step. A GitHub Actions workflow ran on each push to the master branch and used an OpenID Connect (OIDC) role to run <code>aws s3 sync --delete</code> against a bucket, then invalidated every path in a CloudFront distribution <a href='#ref-8'>[8]</a>. The workflow's first version dates from 2019. The S3 sync used a public-read object ACL, which the AWS CLI documents as a canned ACL applied to each uploaded object <a href='#ref-9'>[9]</a>.</p>
+      <p>CloudFront serves content from a worldwide set of edge locations and keeps copies of objects in several of them, with a default cache lifetime of 24 hours <a href='#ref-8'>[8]</a>. The cluster had no such layer. Its ingress was a Gateway API implementation with per-hostname listeners and TLS certificates from cert-manager. The cluster already served the other sites and services in the house behind the same gateway, so the listener pattern existed before this work. What did not exist was an external, publicly trusted name for a hostname that was not under the house domain.</p>
+      <p>Two terms need defining. A Gateway API <em>listener</em> is a port and protocol on a gateway, with an optional hostname that selects the traffic it accepts. A <em>Server Name Indication</em> (SNI) value is the host name a TLS client sends in its first message, which lets one address serve several certificates <a href='#ref-1'>[1]</a>. Because a listener with a hostname can reference one certificate, a per-hostname listener is the simple way to serve two publicly trusted names from one gateway <a href='#ref-5'>[5]</a>.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>The design has two paths that meet at the image. The request path runs from a visitor's DNS lookup to a gateway listener, a route, a service and the nginx pod. The publish path runs from a push to the site repository, through a container registry and Flux image automation, to a new Deployment revision. Figure 1 shows both.</p>
+      <figure>
+        <svg viewBox='0 0 760 270' role='img' aria-label='Request path from visitor through gateway listener and route to service and pod, and the publish path from repository push through registry and Flux image automation to the deployment'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='20' y='30' width='120' height='50' rx='4'/>
+          <text x='80' y='60' text-anchor='middle'>Visitor</text>
+          <rect class='box' x='200' y='30' width='190' height='50' rx='4'/>
+          <text x='295' y='60' text-anchor='middle'>Gateway listeners</text>
+          <rect class='box' x='450' y='30' width='130' height='50' rx='4'/>
+          <text x='515' y='60' text-anchor='middle'>HTTPRoute</text>
+          <rect class='box' x='630' y='30' width='120' height='50' rx='4'/>
+          <text x='690' y='55' text-anchor='middle'>Service</text>
+          <text x='690' y='72' text-anchor='middle'>and pod</text>
+          <path class='line' d='M140 55H200' marker-end='url(#arrow)'/>
+          <path class='line' d='M390 55H450' marker-end='url(#arrow)'/>
+          <path class='line' d='M580 55H630' marker-end='url(#arrow)'/>
+          <rect class='box' x='20' y='150' width='150' height='50' rx='4'/>
+          <text x='95' y='180' text-anchor='middle'>Frontend repo push</text>
+          <rect class='box' x='220' y='150' width='170' height='50' rx='4'/>
+          <text x='305' y='180' text-anchor='middle'>Container registry</text>
+          <rect class='box' x='430' y='150' width='200' height='50' rx='4'/>
+          <text x='530' y='180' text-anchor='middle'>Flux image automation</text>
+          <rect class='box' x='660' y='150' width='90' height='50' rx='4'/>
+          <text x='705' y='180' text-anchor='middle'>Deployment</text>
+          <path class='line' d='M170 175H220' marker-end='url(#arrow)'/>
+          <path class='line' d='M390 175H430' marker-end='url(#arrow)'/>
+          <path class='line' d='M630 175H660' marker-end='url(#arrow)'/>
+          <path class='line' d='M705 150V85' marker-end='url(#arrow)'/>
+          <text x='20' y='240' text-anchor='start'>Top row: request path. Bottom row: publish path, which updates the pod above.</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> The two paths. A request is matched on hostname at the listener, then on hostname again at the route. A release reaches the cluster only when a new semantic version tag appears in the registry.</figcaption>
+      </figure>
+      <p>Each hostname has its own HTTPS listener in TLS termination mode, and each listener points at a certificate Secret. The Gateway API TLS guide says listener TLS settings apply to all domains that satisfy the listener's hostname criteria, and that a more specific hostname takes priority <a href='#ref-5'>[5]</a>. The route carries both hostnames and names both listeners as parents, so it attaches to each. cert-manager's Gateway integration creates a Certificate for each listener that has a non-empty hostname and TLS mode Terminate, and it skips listeners that do not meet both conditions <a href='#ref-7'>[7]</a>. The design therefore has six objects that must agree: two listeners, two Certificates, one route and one Service.</p>
+      <p>Certificates come from Let's Encrypt, which validates control of each name with the HTTP-01 challenge. That challenge requires the response to be served on port 80 at a fixed path under <code>/.well-known/acme-challenge/</code> <a href='#ref-4'>[4]</a>. The redirect from port 80 to HTTPS is therefore part of the certificate path, not only a convenience. Let's Encrypt also publishes a staging environment whose certificates are not trusted by browsers, and it advises testing there before production <a href='#ref-3'>[3]</a>.</p>
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The move ran in five stages, and the order mattered. Stage one put the site on the cluster with no public traffic. The Deployment runs the nginx image, the Service is a ClusterIP, and both Certificates were declared against the staging issuer. The route was checked by sending requests to the gateway address with the hostname set, using curl's <code>--resolve</code> option <a href='#ref-11'>[11]</a>. Stage one was complete when both hostnames returned the same page from the cluster. Public DNS was not part of the first change.</p>
+      <p>Stage two moved public DNS, and it sits here for a reason that is easy to miss. HTTP-01 validation is made by the certificate authority from the public internet, so it can only succeed once the public name leads to the cluster <a href='#ref-4'>[4]</a>. The project history does not record the DNS change itself. It can be bounded from the certificates: the commit that added the site, at 10:55 on 18 May 2026, says public DNS was not yet wired, and by 11:21 both staging certificates had been issued. The names therefore reached the gateway in between.</p>
+      <p>Stage three switched both Certificates to the production issuer, 26 minutes after the first change. Both were ready about three minutes later. Staging came first because each production order counts against a limit of 50 certificates per registered domain in any seven days <a href='#ref-2'>[2]</a>. Staging certificates fail ordinary TLS verification, so the test between the two stages had to tell curl to skip that check. The price of this order is a gap, minutes long here, in which the public names already point at the cluster but the certificate is not one that browsers trust. Section 6.4 describes how to avoid it.</p>
+      <p>Stage four automated the release. The site repository's CI publishes a semantic-version tag on each master push. Flux's ImageRepository lists the tags, an ImagePolicy filters and selects one <a href='#ref-10'>[10]</a>, and image automation commits the new tag into the overlay. Every step polls on an interval, so the worst case from push to rollout is about 2 hours and 10 minutes. That figure is derived from the configured intervals and was not timed.</p>
+      <p>Stage five removed the old publish path in one change: the cloud-credential step, the upload and the invalidation. The AWS role the workflow assumed was deleted on 2026-07-01, and no master push happened until 2026-08-08. The broken step was therefore latent, never run against a real push. The cleanup merge was followed by a push that validated the tag, image and rollout.</p>
+      <p>Two traps cost more time than the rest. The first is the two-listener route. A route with one parent for two hostnames can leave one name without a working listener, with no error on the route that shows it, so each name must be tested separately after any gateway change. The second is pull-secret ordering. The registry is private, so the ImageRepository needs a pull secret in its namespace. A mirrored secret solves that only if the Kustomization that creates the automation depends on the mirror. Without that dependency, a cold bootstrap scans before the secret exists and the scan fails.</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>The measurements below are one run from one client on the home network. The client used the internal path to the gateway, so the numbers describe the cluster's response time from inside the house. They say nothing about a visitor on another network, and this paper does not compare them with the old CloudFront path. No measurements of the old path were taken for this paper.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Response timings from one LAN client, default resolver, one new connection per request. Times are in milliseconds. Medians with the observed range in brackets.</caption>
+          <thead><tr><th>Measure</th><th class='num'>www (n=14)</th><th class='num'>apex (n=5)</th></tr></thead>
+          <tbody>
+            <tr><td>TCP connect, median</td><td class='num'>2.9 (2.5 to 3.2)</td><td class='num'>2.8 (2.7 to 3.1)</td></tr>
+            <tr><td>TLS handshake complete, median</td><td class='num'>9.3 (8.8 to 11.3)</td><td class='num'>8.9 (8.7 to 9.4)</td></tr>
+            <tr><td>Time to first byte, median</td><td class='num'>10.7 (10.0 to 12.9)</td><td class='num'>9.9 (9.7 to 10.3)</td></tr>
+            <tr><td>Total time, median</td><td class='num'>11.2 (10.4 to 13.6)</td><td class='num'>10.5 (10.1 to 11.0)</td></tr>
+            <tr><td>Response size and status</td><td class='num'>79,197 bytes, 200</td><td class='num'>79,197 bytes, 200</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Each sample includes a new TCP and TLS handshake, because every request was a separate curl process. The HTTP request on port 80 returned a 301 redirect to HTTPS in one sample. The gateway's Envoy proxy reported an upstream service time of 0 ms on the one response whose headers were captured. That is a single header sample, not a distribution.</p>
+      <p>The second result is the runtime footprint. The site's pod has one replica with a memory request of 250 MiB. A seven-day view taken in August 2026 showed a peak resident set of 21.7 MiB, and the vertical autoscaler's recommendation was its own floor, not a measurement. The August 2026 snapshot also recorded zero restarts on the pod then running. These are the observations available, not a stress test.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 2.</strong> What changed in the publish path, from the recorded history.</caption>
+          <thead><tr><th>Stage</th><th>Before</th><th>After</th></tr></thead>
+          <tbody>
+            <tr><td>Origin</td><td>S3 bucket with website content</td><td>nginx image in a Deployment, one replica</td></tr>
+            <tr><td>Edge</td><td>CloudFront distribution, invalidated on each push</td><td>None in front of the gateway</td></tr>
+            <tr><td>Certificates</td><td>Managed by CloudFront</td><td>Let's Encrypt via cert-manager, one per hostname</td></tr>
+            <tr><td>Release trigger</td><td>Push to master</td><td>Semantic version tag, then Flux automation</td></tr>
+            <tr><td>Automated release tags to date</td><td>Not applicable</td><td>18 image bumps, v0.0.0 to v0.17.2</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p><strong>Prerequisites.</strong> A Kubernetes cluster with the Gateway API custom resources and one conformant gateway implementation running. The move used kgateway. Any implementation with per-listener TLS termination should work, but I have not tested another one. You also need cert-manager with an ACME ClusterIssuer for staging and one for production, Flux with the image reflector and image automation controllers, a registry the cluster can pull from, a domain you control and the ability to change its DNS records. You should be comfortable with YAML, basic DNS and how TLS certificates are issued and trusted. The smallest setup that should work is one node, one gateway, one hostname pair and manual releases. I have not run that setup, so treat it as a hypothesis.</p>
+
+      <p>What follows is distilled from one move. It has not been rehearsed as a standalone procedure, so practise with a spare hostname before you touch one that people use.</p>
+
+      <h3>6.1 Packaging the site and proving the workload alone</h3>
+      <p>Make the site an image that is a stock nginx image with your files copied into its document root, <code>/usr/share/nginx/html</code>. Deploy it as a Deployment with one replica behind a ClusterIP Service, and wait for the rollout. Nothing is reachable from outside yet, which is the point. The check that means something is a byte comparison: a response body that matches the file on disk. A stock nginx welcome page means the files went to the wrong directory. To back out, delete the Deployment and Service, since nothing persistent was created.</p>
+
+      <h3>6.2 One listener per hostname, and a route attached to both</h3>
+      <p>Give the gateway one HTTPS listener per public name, each with a hostname, port 443, protocol HTTPS, TLS mode <code>Terminate</code>, and a certificate reference naming a Secret. This design uses one listener per name because each listener references one certificate, and this site gets one Let's Encrypt certificate per name. The TLS guide says listener TLS settings apply to every domain matching the listener's hostname, and that a more specific match takes priority <a href='#ref-5'>[5]</a>. The cert-manager Gateway integration creates Certificates only for listeners that have a hostname and Terminate mode, and skips the rest <a href='#ref-7'>[7]</a>. A listener that never gets its Secret usually has one of those two fields wrong. I did not verify how your implementation reports a listener waiting for its Secret, so read the listener conditions directly.</p>
+      <p>Create one Certificate per name. It names the Secret in <code>secretName</code>, lists the names in <code>dnsNames</code>, and points at the issuer in <code>issuerRef</code>. cert-manager stores the signed certificate and key in that Secret <a href='#ref-6'>[6]</a>. Point it at the staging issuer first. With HTTP-01 it will stay pending until public DNS leads to the cluster, and that is expected at this stage.</p>
+      <p>Attach the route last. An HTTPRoute receives traffic only through its <code>parentRefs</code>, and hostnames are matched before other rules <a href='#ref-12'>[12]</a>. List both hostnames and reference both listeners, using the field that selects one listener within the gateway. I did not check that field's exact name against the reference page for your version, so confirm it before relying on it. The route status should show both parents accepted. One accepted parent covering two hostnames is the trap from section 4.</p>
+
+      <h3>6.3 Testing each name from inside the network before touching DNS</h3>
+      <p>Send requests to the gateway's internal address while naming the public hostname. The curl manual describes <code>--resolve</code> as a custom address for a host and port pair <a href='#ref-11'>[11]</a>. The TLS SNI and Host header still carry the real name, so the gateway behaves as it would for a visitor. Test each name separately. Expect a 200 and a body whose checksum matches the file in the image. The common false pass is a 200 from a different page, because a shared gateway may answer an unmatched name with something that is not yours. A listener without a valid Secret may refuse HTTPS altogether, so put a temporary self-signed certificate in each Secret for this stage, or test the route over port 80 before you add the redirect. I did not run either variant here. Backing out costs nothing here, because DNS has not changed.</p>
+
+      <h3>6.4 Choosing how the first certificate is issued</h3>
+      <p>This is the decision that sets the order of everything after it. With HTTP-01, Let's Encrypt fetches a file from your public name on port 80, at a path under <code>/.well-known/acme-challenge/</code> <a href='#ref-4'>[4]</a>. The name must therefore already point at the cluster, and there will be a short time in which visitors reach a site whose certificate they cannot trust. That was acceptable for a personal site. If it is not acceptable for yours, use the DNS-01 challenge instead, which proves control through a DNS record and does not need the web server to be reachable <a href='#ref-4'>[4]</a>. A trusted certificate can then be waiting before any visitor arrives. I used HTTP-01 and have not tested the DNS-01 route.</p>
+      <p>Whichever you choose, prove it against staging, then switch the issuer to production and repeat the test with normal certificate verification. A staging certificate should fail that verification <a href='#ref-3'>[3]</a>. If it passes, something other than the staging certificate is being served. Do not retry production in a loop, because each issued certificate counts against the weekly limit <a href='#ref-2'>[2]</a>.</p>
+
+      <h3>6.5 Moving public DNS, and keeping the old origin</h3>
+      <p>Change public records only after the route has passed its tests from inside the network. Lower the record's TTL well in advance, so that a mistake can be undone quickly. Check the result against a public resolver, because an internal resolver returns the internal address and hides the change. Resolvers hold the old answer for the record's TTL, so the previous origin must keep serving for at least one full TTL. Keep its storage much longer than that, since it is your way back. Back out by restoring the old value and waiting out the TTL again. The false pass is a check that succeeds from your own network while your resolver still holds the old answer.</p>
+
+      <h3>6.6 Automating releases with image policies</h3>
+      <p>Publish a semver-tagged image on each release. An ImageRepository polls the registry and lists the tags. An ImagePolicy narrows them with <code>filterTags.pattern</code>, optionally extracting a comparison value, and then a <code>semver</code> <code>range</code> picks the highest version that fits <a href='#ref-10'>[10]</a>. The filter decides safety: a loose pattern lets an unrelated or prerelease tag win, so anchor it to the release format and test it against the real tag list. Verify by reading the policy's latest tag and then the Deployment's running image after rollout. A mismatch there points at the apply step, not the policy. Back out by pinning the overlay to the last good tag in git, then confirming the automation does not move it again.</p>
+
+      <h3>6.7 Retiring the old publish path</h3>
+      <p>Remove the cloud steps from the pipeline first, then the cloud role, then the old origin and its credentials. A pipeline that names a deleted role fails on its next push, which may be months away, so prove the removal with a push that runs the whole pipeline to the end, including tagging and image publishing. Keep an exported copy of the old configuration.</p>
+
+      <h3>6.8 Suggested extensions</h3>
+      <p>Four measurements would strengthen these claims: timing from an outside network against a CDN, measuring actual push-to-rollout time against the predicted two hours, a second replica under a rolling restart, and whether a cache header changes origin load under repeated requests.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The move trades a managed edge for control over every piece that was hidden. Each stage added a check that a CDN would have made unnecessary, and each check caught a real trap. The staging-first certificates prevented production rate-limit waste, the two-listener route check caught a silent attachment problem, and the latent pipeline failure would have stopped the next release. Most of the work was in the seams between the parts, not in the files.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <p>The timing data is one client, one run, 19 samples taken in a single session, all on the home network. It cannot show what a visitor on another network experiences, and it has no load component. The paper does not compare the cluster with the CloudFront path because no timings of that path were recorded for this work.</p>
+      <p>The edge was given up, and the paper cannot quantify what that costs. CloudFront serves from many locations and caches objects near viewers for 24 hours by default <a href='#ref-8'>[8]</a>. This cluster has no cache in front of the gateway, so every request reaches the origin. The site also has no managed failover to a second location, which a CDN provides as a matter of course.</p>
+      <p>Certificates now depend on port 80 being reachable for each HTTP-01 challenge <a href='#ref-4'>[4]</a>. Under CloudFront, certificates were managed at the edge and this dependency did not exist.</p>
+      <p>No cost comparison is made. The paper has no data on what the AWS account cost before or after the move, or on the power used by the cluster, so no conclusion about cost is drawn.</p>
+      <p>The release interval is reasoned from configured intervals and was not measured. The 18 automated image bumps are counted from the cluster's history of tag changes, and each one is a commit made by the automation.</p>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>A static site moved from S3 and CloudFront to a three-node cluster with a per-hostname gateway, Let's Encrypt certificates, and Flux image automation. The in-network response time was a median of 11.2 ms for the www name over 14 requests. The move's real content was the edge: names, certificates, routing and the release path, each of which a CDN had been hiding. The steps in section 6 and the traps in section 4 are the parts another person can reuse. The edge that was given up is not measured here, and it is the first thing to measure before repeating the move for a site with real traffic.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>IETF, <em>RFC 6066: Transport Layer Security (TLS) Extensions</em>, section 3, Server Name Indication. <a href='https://datatracker.ietf.org/doc/html/rfc6066#section-3'>https://datatracker.ietf.org/doc/html/rfc6066#section-3</a></li>
+        <li id='ref-2'>Internet Security Research Group, <em>Let's Encrypt Rate Limits</em>. <a href='https://letsencrypt.org/docs/rate-limits/'>https://letsencrypt.org/docs/rate-limits/</a></li>
+        <li id='ref-3'>Internet Security Research Group, <em>Let's Encrypt Staging Environment</em>. <a href='https://letsencrypt.org/docs/staging-environment/'>https://letsencrypt.org/docs/staging-environment/</a></li>
+        <li id='ref-4'>Internet Security Research Group, <em>Let's Encrypt Challenge Types</em>. <a href='https://letsencrypt.org/docs/challenge-types/'>https://letsencrypt.org/docs/challenge-types/</a></li>
+        <li id='ref-5'>Kubernetes Gateway API project, <em>TLS Guide</em>. <a href='https://gateway-api.sigs.k8s.io/guides/tls/'>https://gateway-api.sigs.k8s.io/guides/tls/</a></li>
+        <li id='ref-6'>cert-manager project, <em>Certificate resource</em>. <a href='https://cert-manager.io/docs/usage/certificate/'>https://cert-manager.io/docs/usage/certificate/</a></li>
+        <li id='ref-7'>cert-manager project, <em>Gateway usage</em>. <a href='https://cert-manager.io/docs/usage/gateway/'>https://cert-manager.io/docs/usage/gateway/</a></li>
+        <li id='ref-8'>Amazon Web Services, <em>What is Amazon CloudFront?</em>, Amazon CloudFront Developer Guide. <a href='https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Introduction.html'>https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Introduction.html</a></li>
+        <li id='ref-9'>Amazon Web Services, <em>aws s3 sync</em>, AWS CLI command reference. <a href='https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html'>https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html</a></li>
+        <li id='ref-10'>Flux project, <em>ImagePolicy</em>, Flux image automation components. <a href='https://fluxcd.io/flux/components/image/imagepolicies/'>https://fluxcd.io/flux/components/image/imagepolicies/</a></li>
+        <li id='ref-11'>curl project, <em>curl manual</em>, the --resolve option. <a href='https://curl.se/docs/manpage.html'>https://curl.se/docs/manpage.html</a></li>
+        <li id='ref-12'>Kubernetes Gateway API project, <em>HTTP Routing Guide</em>. <a href='https://gateway-api.sigs.k8s.io/guides/http-routing/'>https://gateway-api.sigs.k8s.io/guides/http-routing/</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>

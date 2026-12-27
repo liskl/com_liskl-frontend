@@ -1,0 +1,194 @@
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" /><!-- Bootstrap CSS -->
+  <!-- <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" /> -->
+  <link rel="stylesheet" href="/assets/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" />
+  <title>Point-in-Time Recovery for Seven Postgres Clusters with the Barman Cloud Plugin | Loren Lisk</title>
+  <link rel='openid2.provider' href='https://www.google.com/accounts/o8/ud?source=profiles' />
+  <link rel='openid2.local_id' href='http://www.google.com/profiles/loren.lisk09' />
+  <link rel='shortcut icon' href='/favicon.ico' />
+  <link rel='stylesheet' href='/assets/css/main.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/recommend.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/print.css' media='print' type="text/css" />
+  <script data-ad-client="ca-pub-3132001591962373" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+</head>
+
+<body>
+<!-- title: Point-in-Time Recovery for Seven Postgres Clusters with the Barman Cloud Plugin -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 8 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Point-in-Time Recovery for Seven Postgres Clusters with the Barman Cloud Plugin</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed August 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A nightly <code>pg_dump</code> gives a recovery point at the moment the dump ran and nothing between dumps. In August 2026 seven CloudNativePG (CNPG) Postgres clusters in one homelab moved to continuous write-ahead log (WAL) archiving with weekly base backups, written through the Barman Cloud CNPG-I plugin to an S3-compatible object store. Object-store access uses short-lived workload identity, so none of the seven archives through a stored key. Each cluster was accepted only after a point-in-time recovery (PITR) drill: two rows written about 25 seconds apart, a scratch cluster recovered to a target between them, and the restored cluster checked for the first row and not the second. Restore-to-latest was rejected as a test because it cannot show that replay stops at a chosen moment. All seven drills are recorded as passed in their tracker entries. The evidence is one homelab, one run per cluster, with scratch clusters deleted afterwards, so the drills cannot be repeated from the current state. Restore duration was not measured. Two of the seven clusters were decommissioned later in 2026.</p>
+        <p class='keywords'><strong>Keywords:</strong> PostgreSQL, point-in-time recovery, write-ahead log, CloudNativePG, Barman Cloud, workload identity, restore drill</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>A backup is only as good as the restore it allows. A logical dump taken every night has two weaknesses that matter for a database. It loses up to a day of writes, and it can only be restored to the instant the dump started. If a bad migration runs at 14:05 and the last dump ran at 03:00, the dump cannot help. The only way to get back to 14:04 is to keep the write stream itself, and PostgreSQL already produces it: the WAL. Continuous archiving ships every WAL segment to durable storage as it is filled, and a base backup gives the replay a starting point. Together they allow recovery to any moment inside the retained window <a href='#ref-1'>[1]</a>.</p>
+      <p>This is worth doing at home scale for the same reason it is worth doing at work. The databases here include one holding data that cannot be regenerated, and a restore that has never been rehearsed is a hope, not a backup. Continuous archiving is cheap to run when the base backup interval is chosen with the WAL rate in mind.</p>
+      <p>The central hypothesis is this: for a CNPG cluster, continuous WAL archiving plus a weekly base backup gives PITR over a 30-day window at about a quarter of the storage that nightly base backups would need, and the claim is only established by a restore to a target between two known writes. At the end, a reader should have a method to decide whether a given cluster can be restored to a chosen moment, and a list of the traps that made the first attempts fail.</p>
+
+      <h2 id='background'>2. Background</h2>
+      <p>CloudNativePG runs Postgres as a Kubernetes resource. The operator creates a primary and replicas, and backups are declared alongside the cluster. The in-tree backup API, <code>.spec.backup.barmanObjectStore</code>, has been deprecated since CNPG 1.26 in favour of the Barman Cloud Plugin <a href='#ref-3'>[3]</a>. The plugin is a CNPG-I component: it runs as its own Deployment in the operator's namespace, and each Cluster opts in through <code>spec.plugins</code> with the name <code>barman-cloud.cloudnative-pg.io</code> and <code>isWALArchiver: true</code>. Each object store is an <code>ObjectStore</code> resource <a href='#ref-4'>[4]</a>. The repository calls it the reference CNPG-I backup and restore plugin for Barman Cloud <a href='#ref-6'>[6]</a>.</p>
+      <p>Volume snapshots were rejected. A cold snapshot gives only snapshot-granularity recovery, and an online snapshot still needs an object store for the WAL archiver. The requirement was fixed first: PITR, meaning object-store base backups and continuous WAL archiving.</p>
+      <p>Two terms need defining. A <em>base backup</em> is a physical copy of the data directory taken while the database runs. WAL is the sequence of change records that PostgreSQL writes before it changes data files. A base backup alone cannot be restored to an arbitrary moment. The documented requirement is a continuous sequence of archived WAL reaching back at least to the start of the base backup, and replay can stop at a recovery target <a href='#ref-1'>[1]</a>.</p>
+      <p>Object-store credentials were the constraint that shaped the design. The object store is MinIO, configured here to accept OpenID Connect (OIDC) web identity through the security token service (STS). Under <code>AssumeRoleWithWebIdentity</code> a caller presents an identity token and receives temporary credentials, with no long-term key in the calling application <a href='#ref-7'>[7]</a>. The workload identity is a SPIFFE ID issued by SPIRE. Its JWT form, a JWT-SVID, carries the SPIFFE ID in <code>sub</code> and must carry an <code>aud</code> claim that the consumer validates <a href='#ref-9'>[9]</a>. Before this work the fleet had one remaining static key, used for the one cluster on the in-tree API. Removing it was part of the goal.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>Each cluster has three parts: the Postgres pods with the plugin sidecar, one <code>ObjectStore</code> per cluster, and a small bridge Deployment in the same namespace. The bridge exists because of a structural limit. The plugin adds its own sidecar to an instance pod, but offers no way to add a second one of your choosing (a homelab observation). Kubernetes projected volumes have no CSI source <a href='#ref-10'>[10]</a>, and the CNPG field accepts only a subset of the sources (also a homelab observation). A SPIFFE Workload API socket therefore cannot reach the instance pod directly. The bridge holds the workload identity, requests a JWT-SVID with the audience for that cluster, and writes it to a Kubernetes Secret. CNPG projects the Secret into the instance pods, and the sidecar reads it as a web identity token file.</p>
+      <figure>
+        <svg viewBox='0 0 760 280' role='img' aria-label='Diagram: the Postgres primary pod pushes WAL and base backups to the object store. The bridge Deployment writes a token Secret, which is projected into the primary pod as a token file.'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='20' y='40' width='200' height='70' rx='4'/>
+          <text x='120' y='70' text-anchor='middle'>Postgres primary pod</text>
+          <text x='120' y='92' text-anchor='middle' class='muted'>plus barman sidecar</text>
+          <rect class='box' x='300' y='40' width='200' height='70' rx='4'/>
+          <text x='400' y='70' text-anchor='middle'>Object store</text>
+          <text x='400' y='92' text-anchor='middle' class='muted'>WAL and base backups</text>
+          <rect class='box' x='20' y='190' width='200' height='70' rx='4'/>
+          <text x='120' y='220' text-anchor='middle'>Projected token file</text>
+          <text x='120' y='242' text-anchor='middle' class='muted'>from a Secret</text>
+          <rect class='box' x='300' y='190' width='200' height='70' rx='4'/>
+          <text x='400' y='220' text-anchor='middle'>Bridge Deployment</text>
+          <text x='400' y='242' text-anchor='middle' class='muted'>holds the identity</text>
+          <path class='line' d='M220 75H300' marker-end='url(#arrow)'/>
+          <text x='260' y='66' text-anchor='middle' class='muted'>push</text>
+          <path class='line' d='M120 190V110' marker-end='url(#arrow)'/>
+          <text x='132' y='152' class='muted'>mounted</text>
+          <path class='line' d='M300 225H220' marker-end='url(#arrow)'/>
+          <text x='260' y='216' text-anchor='middle' class='muted'>writes</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> The sidecar pushes WAL and base backups to the object store. The bridge keeps the workload identity current and publishes it as a file the sidecar reads for web identity exchange. The bridge never contacts the object store.</figcaption>
+      </figure>
+      <p>The bucket for each cluster has no lifecycle expiry rule. Retention is handled by the plugin through <code>ObjectStore.spec.retentionPolicy</code>, which the upstream concepts page describes as managing the life cycle of archived WALs and backups <a href='#ref-5'>[5]</a>. An age-based expiry rule on the bucket would delete WAL that a surviving base backup still depends on, so each backup would look present and restore to nothing. The problem is silent. Bucket lifecycle rules are applied outside GitOps, so a reconciler cannot see them.</p>
+      <p>The schedule is weekly. The write-ahead log, not the base backup, supplies the granularity of PITR, and a base backup only chooses where replay starts. Measured WAL production across the fleet was about 232 MiB per day over about 2.6 GB of databases. At 30 days of retention, nightly base backups were projected at about 33 GiB and weekly at about 8 GiB, against 54.7 GiB of usable free space on the target pool. The projection comes from the measured WAL rate. It was not observed, and the sample period was not recorded.</p>
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <h3>4.1 Order of operations</h3>
+      <p>The order mattered more than any single manifest. The plugin was installed, and then the operator had to be restarted, because a running operator does not register a plugin installed after it started. The symptom is the misleading one described in Section 6.2: the plugin and the Cluster both report ready, yet instance pods come up without the sidecar and backups fail. Each cluster then followed the same sequence. The bridge was deployed first, since its Secret had to exist before the Cluster referenced it. The bucket was created with no expiry rule, then the ObjectStore and the Cluster's plugin entry, then the weekly ScheduledBackup. Those schedules asked for an immediate first backup, and that backup raced the sidecar rollout and lost. The result was one failed Backup object per onboarding, which was harmless once the cause was known.</p>
+      <p>The serverName used by the plugin belongs in the plugin parameters of the Cluster, not in the ObjectStore. The ScheduledBackup uses a six-field, seconds-first cron expression, which the upstream page documents <a href='#ref-3'>[3]</a>. A five-field habit was the cause of the hourly schedule described in Section 6.5, which produced 721 completed base backups for a 78 MB database.</p>
+
+      <h3>4.2 Credentials and token freshness</h3>
+      <p>The sidecar reads its web identity token through the environment, and the SDK performs <code>AssumeRoleWithWebIdentity</code> with it <a href='#ref-8'>[8]</a>. An earlier attempt used the cluster's Kubernetes service account token as the identity. It failed because the API server does not serve anonymous OIDC discovery, so the object store could not fetch the issuer's keys. The STS endpoint was overridden through <code>AWS_ENDPOINT_URL_STS</code>, and the botocore inside the sidecar image honoured it. Token freshness caused the most trouble after go-live. The first bridge republished on a fixed 20-minute timer. The identity helper renews every 15 to 30 minutes, so the timer sometimes published a token already about 30 minutes old and held it for another 20. Archiving and retention then failed in bursts of about five minutes. In a six-hour sample, three of seven clusters failed, with 72, 38 and 24 hits. No WAL was lost, because PostgreSQL retries. The bridge now hashes the token file every 60 seconds and publishes only on change. The lesson was to check the whole chain: helper output, Secret and reader.</p>
+
+      <h3>4.3 The two-row drill</h3>
+      <p>Restore-to-latest was rejected as evidence. A recovery to the end of available WAL restores the current state and does replay WAL, but a restore that lands on the newest state cannot show that replay stopped at a chosen point <a href='#ref-1'>[1]</a>. The drill therefore uses two rows. A row BEFORE is written and its commit time recorded. After about 25 seconds, a row AFTER is written and its time recorded. A scratch cluster is then recovered from the object store with a recovery target between the two commits <a href='#ref-2'>[2]</a>. The pass is a restore that contains BEFORE and not AFTER, while the source still holds both. A restore with both rows means replay did not stop at the target. A restore with neither means the data was not reached at all. The check needs a real WAL chain, so the drill is only meaningful after the archive checks in Section 6.6 pass.</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>All seven clusters completed onboarding and the drill on 20 August 2026. Table 1 gives the per-cluster outcome. Clusters are labelled C1 to C7. C1 was the pathfinder, and the others followed its pattern. The drill targets for C2, C4 and C5 were not timestamped in the record, so only the row gap is given for them.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Per-cluster outcome of the migration. Source: the close record of each onboarding item, with times as recorded there. "Before" is the backup state before the change.</caption>
+          <thead><tr><th>Cluster</th><th>Before</th><th>After</th><th class='num'>Row gap</th><th>Target between rows</th><th>Drill</th></tr></thead>
+          <tbody>
+            <tr><td>C1</td><td>pg_dump CronJob</td><td>PITR plus weekly base</td><td class='num'>~30 s</td><td>12:11:20 (writes 12:11:06, 12:11:36)</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C2</td><td>pg_dump CronJob</td><td>PITR plus weekly base</td><td class='num'>~25 s</td><td>not timestamped</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C3</td><td>pg_dump CronJob</td><td>PITR plus weekly base</td><td class='num'>26 s</td><td>13:22:01 (writes 13:21:49, 13:22:15)</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C4</td><td>none</td><td>PITR plus weekly base</td><td class='num'>~25 s</td><td>not timestamped</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C5</td><td>none</td><td>PITR plus weekly base</td><td class='num'>~25 s</td><td>not timestamped</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C6</td><td>none</td><td>PITR plus weekly base</td><td class='num'>26 s</td><td>13:42:42 (writes 13:42:30, 13:42:56)</td><td>PASS, earlier row only</td></tr>
+            <tr><td>C7</td><td>in-tree barman</td><td>plugin, same path kept</td><td class='num'>26 s</td><td>13:08:57 (writes 13:08:45, 13:09:11)</td><td>PASS, earlier row only</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>All seven drills are recorded as passed. Four have exact timestamps; the other three record only the row gap and the pass. C1 has a second, stronger drill. Its newest base backup was taken at 13:45:48, and the recovery target was 14:20:29. The restored cluster contained a row written at 14:20:17, in a database that had been created about 35 minutes after the base backup and later dropped. A base-backup-only restore could not contain that row. The stronger form was run only on C1 and is not claimed for the rest.</p>
+      <p>Three further measurements. The schedule bug produced 721 completed base backups and 4.15 GiB for a 78 MB database before it was fixed. C1's base backup was 24 MiB for a 474 MB database, and its archiving was confirmed by WAL objects under its prefix, not only by the status condition. The storage figures in Section 3 are projections, not observations.</p>
+      <p>Two clusters were later decommissioned, in October and December 2026. On 27 December 2026 the five surviving original clusters showed ContinuousArchiving set to True with all instances ready. The latest weekly backups of the clusters checked were completed.</p>
+
+      <h2 id='replicate'>6. Replicating This</h2>
+      <h3>6.1 Prerequisites</h3>
+      <p>What follows is distilled from one cluster. It has not been rehearsed as a standalone procedure, so work through it on a disposable database first. Keep your existing backups running, and do not retire them until you have restored from the new ones yourself.</p>
+      <p>The work ran on a three-node K3s cluster with iSCSI-backed volumes, CloudNativePG (CNPG) 1.30.0 at completion, the Barman Cloud plugin v0.14.0 at completion, cert-manager for the plugin's certificates, and MinIO as the object store. The reader should be comfortable with Kubernetes reconciliation, Postgres roles and backups, and creating buckets on an S3-compatible service. The smallest setup that should still work is one three-instance cluster, one bucket, and a static access key held in a Secret, which the upstream usage page documents <a href='#ref-4'>[4]</a>. That smaller setup was not run as such here, so treat it as untested. Only the credential stage changes if you take it.</p>
+
+      <h3>6.2 Installing the operator and the plugin</h3>
+      <p>Start with the operator. The in-tree <code>barmanObjectStore</code> API is deprecated from CNPG 1.26, so run 1.26 or later <a href='#ref-3'>[3]</a>. Install the plugin into the operator's namespace, since registration is namespace-local, and follow the repository's installation instructions <a href='#ref-6'>[6]</a>. Then restart the operator's Deployment before any Cluster refers to the plugin. CNPG discovers plugins by watching Services with a plugin label, and an operator that was already running did not register the plugin in this homelab. Whether every CNPG release behaves this way was not checked upstream. The failure is quiet. The plugin Deployment reports ready, the Cluster reports ready, and pods roll, but each pod carries only the postgres container, and backups fail with a message that the requested plugin is not available. The check that means something is the operator log, which should name the plugin as registered after the restart.</p>
+
+      <h3>6.3 Preparing the bucket and the credentials</h3>
+      <p>Create one bucket per cluster with no lifecycle expiry rule. This is the step most likely to destroy what you are building without any error. Barman prunes as a set: a base backup together with the unbroken WAL after it, governed by the object store's <code>retentionPolicy</code> <a href='#ref-5'>[5]</a>. A bucket-level age rule does not know about that set, so it deletes WAL that a surviving base backup still needs, and the backups still look present. Check the lifecycle configuration and expect it to report that none exists. Because bucket lifecycle is usually applied outside GitOps, nothing will flag a rule added later.</p>
+      <p>For credentials, the documented path is a Secret with an access key, referenced from the object store's <code>s3Credentials</code> block <a href='#ref-4'>[4]</a>. The homelab used a workload identity instead. The sidecar receives a web identity token file and a role ARN, and the AWS SDK exchanges the token through <code>AssumeRoleWithWebIdentity</code> for short-lived credentials <a href='#ref-7'>[7]</a><a href='#ref-8'>[8]</a>. The token comes from a bridge Deployment in each namespace, which holds a SPIFFE identity, requests a JWT-SVID with a cluster-specific audience, and writes it to a Secret that CNPG projects into the pods <a href='#ref-9'>[9]</a><a href='#ref-10'>[10]</a>. The audience must match on both sides, or the exchange fails with a generic error. Test the policy by writing and reading one object, then reading a second bucket and confirming it is refused. A successful write alone does not show that the policy is scoped. The bridge should publish when the token file changes, not on a timer, because a timer can republish a token that is already old. The false pass is a bridge that is Running while its Secret is stale.</p>
+
+      <h3>6.4 Declaring the object store and the cluster</h3>
+      <p>Declare an <code>ObjectStore</code> for each bucket. It holds the destination path, the S3 endpoint, the credentials, and the <code>retentionPolicy</code>. The field names and the retention value format were not confirmed against the upstream API reference, so check them against the version you install. The Cluster then lists the plugin by name, sets <code>isWALArchiver</code> so the plugin archives WAL, and names the object store in the plugin's parameters <a href='#ref-4'>[4]</a>. The server name belongs in those plugin parameters, not on the ObjectStore, where the admission webhook rejected it here. This is the riskiest moment for a live database, because instance pods roll to pick up the sidecar. Take a logical dump first and check that it restores. Do it on a cluster you can restart, and wait for every instance to show the sidecar and the cluster to return to healthy before going on.</p>
+
+      <h3>6.5 Scheduling base backups</h3>
+      <p>Add a ScheduledBackup that uses the plugin method. Its schedule is a six-field cron expression with seconds first <a href='#ref-3'>[3]</a>. A five-field expression still parses, but each field shifts by one, so a daily intent can become an hourly job. One homelab cluster produced 721 completed base backups for a 78 MB database this way. Weekly base backups were chosen because WAL supplies the granularity and a base backup only sets where replay starts. Leave the immediate flag off until every instance is running the sidecar. An immediate backup fires as the object is created, races the rollout and fails with the same message as in 6.2. The homelab hit this repeatedly. Once the rollout has settled, request a backup by hand and wait for it to complete, because until a base backup exists the archived WAL cannot be restored at all. To back out, remove the ScheduledBackup and leave the bucket and its backups alone.</p>
+
+      <h3>6.6 Verifying that the archive is real</h3>
+      <p>Three observations are involved, and only one proves PITR. A Backup reporting phase completed is necessary. The ContinuousArchiving condition is set by the operator and is also necessary, but neither is sufficient. The proof is the bucket: WAL objects under the cluster's prefix, a count that grows after a write, and a base backup whose size is plausible against the live database, since a silent failure often leaves a few kilobytes. Listing a large bucket can return short without an error, so compare the WAL count with the total size before trusting the number. A timeline change after failover is not a gap. The chain continues on the new timeline, so compare the last segment on the old timeline with the first on the new one. A gap is a missing position on one timeline, and that is the defect a restore would expose.</p>
+
+      <h3>6.7 Running the two-row drill</h3>
+      <p>Restore into a scratch cluster, never over the source. The scratch cluster must only read from the source's bucket. If you copy the source's manifest and leave its archiver entry in place, two clusters will write WAL under one name, and the drill can damage the archive it was meant to prove. Give the scratch cluster no archiver, or a separate destination, and check that before you create it. Write a row and record its commit time. Wait about 25 seconds so the target falls cleanly between writes, then write a second row and record its time. Create a scratch Cluster that bootstraps from the bucket as a recovery source through an external cluster entry that references the plugin, and set the recovery target time between the two commits, with its time zone written out. The upstream recovery page describes the target as the time up to which recovery proceeds <a href='#ref-2'>[2]</a>. When the scratch cluster is up, the first row should be present and the second absent, while the source still holds both. Two false passes matter. A recovery to the newest state proves that the cluster starts, not that replay can stop at a chosen point. And a target only seconds after a base backup exercises very little WAL, so the stronger version of the drill picks a target well past the newest base backup. A restore with neither row means the data was not reached at all. Clean up by deleting the scratch cluster and any test database on the source. Leave the bucket alone.</p>
+
+      <h3>6.8 Backing out and safe stops</h3>
+      <p>Several steps lose access or data, so stop before them. Detach a Cluster's plugin entry before removing the object store it names, and do not delete a bucket that a Cluster still archives to (the reverse order was not tested). Do not add a lifecycle rule to a PITR bucket, even to tidy up. If you retire a logical dump, stop its CronJob but keep its bucket until that bucket's own retention has expired its dumps, because stopping the job does not delete them. On a single-instance cluster, never delete a PVC to rebuild a replica: with no replica to clone from, CNPG bootstraps an empty database. Add replicas first, rotate them, and rotate the primary last, since deleting the primary triggers a failover.</p>
+
+      <h3>6.9 Extensions and open questions</h3>
+      <p>Four questions are worth measuring on your own cluster. How long a restore takes to a target a week after the base backup, compared with one a minute after it; restore time was not measured here. How weekly and nightly base storage compare at your own WAL rate. Whether the stronger drill, a target well past the newest base backup, can run on every cluster. And whether the bridge can be replaced by a simpler credential mechanism without losing rotation, since it is the largest moving part here.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The most useful outcome was a method that fails visibly. Each step had a false pass, and most showed a green status. The operator restart, the token timer and the seconds-first schedule each looked healthy until the archive or the restore was read. The drill is the part most worth copying, because it is cheap and gives a yes or no for a specific moment. The plugin model also traded a stored key for a bridge Deployment in each namespace. That is more moving parts, and it is the cost of removing the key. The plugin, Barman and the CNPG operator are upstream work, and this paper describes their integration here, not their design.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <ul class='points'>
+        <li>One homelab and one run per cluster. The sample is seven drills, and one of them is the stronger form.</li>
+        <li>The drill evidence is the recorded text of each onboarding item. The scratch clusters and their databases were deleted, so the drills cannot be re-run from the current state.</li>
+        <li>Four of the seven drills have exact timestamps. The other three record the pass and the row gap only.</li>
+        <li>Restore duration (recovery time) was not measured at all.</li>
+        <li>The storage figures are projections from a measured WAL rate over an unrecorded period, not observed storage use.</li>
+        <li>The configuration changed after completion. The plugin moved to v0.15.1 in October and v0.16.0 in November 2026, and the operator to 1.30.2. This paper describes the state at completion.</li>
+        <li>Two of the seven clusters were decommissioned later, so the fleet described here no longer exists in full.</li>
+        <li>The upstream usage page we read shows static credentials and does not describe inheritFromIAMRole or web identity, so the credential path here is not cited to upstream. The operator restart requirement is also absent from the upstream pages we read.</li>
+      </ul>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>Seven CNPG Postgres clusters now have continuous WAL archiving with weekly base backups through the Barman Cloud plugin, with no static object-store keys, and each has a recorded two-row drill that restored to a target between two writes. The method is the reusable part. A restore-to-latest shows only that a cluster starts. A drill with a target between two known writes proves that replay stopped where it should. The configuration is cheap to copy, and the traps in Section 4 are the parts that cost time.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>PostgreSQL Global Development Group, <em>Continuous Archiving and Point-in-Time Recovery (PITR)</em>, PostgreSQL documentation. <a href='https://www.postgresql.org/docs/current/continuous-archiving.html'>https://www.postgresql.org/docs/current/continuous-archiving.html</a></li>
+        <li id='ref-2'>CloudNativePG project, <em>Recovery</em>, CloudNativePG 1.30 documentation. <a href='https://cloudnative-pg.io/docs/1.30/recovery/'>https://cloudnative-pg.io/docs/1.30/recovery/</a></li>
+        <li id='ref-3'>CloudNativePG project, <em>Backup</em>, CloudNativePG 1.30 documentation. <a href='https://cloudnative-pg.io/docs/1.30/backup/'>https://cloudnative-pg.io/docs/1.30/backup/</a></li>
+        <li id='ref-4'>CloudNativePG project, <em>Barman Cloud Plugin: Usage</em>. <a href='https://cloudnative-pg.io/plugin-barman-cloud/docs/usage/'>https://cloudnative-pg.io/plugin-barman-cloud/docs/usage/</a></li>
+        <li id='ref-5'>CloudNativePG project, <em>Barman Cloud Plugin: Concepts</em>. <a href='https://cloudnative-pg.io/plugin-barman-cloud/docs/concepts/'>https://cloudnative-pg.io/plugin-barman-cloud/docs/concepts/</a></li>
+        <li id='ref-6'>CloudNativePG project, <em>plugin-barman-cloud</em>, source repository. <a href='https://github.com/cloudnative-pg/plugin-barman-cloud'>https://github.com/cloudnative-pg/plugin-barman-cloud</a></li>
+        <li id='ref-7'>Amazon Web Services, <em>AssumeRoleWithWebIdentity</em>, AWS Security Token Service API Reference. <a href='https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html'>https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html</a></li>
+        <li id='ref-8'>Amazon Web Services, <em>Assume role credential provider</em>, AWS SDKs and Tools reference guide. <a href='https://docs.aws.amazon.com/sdkref/latest/guide/feature-assume-role-credentials.html'>https://docs.aws.amazon.com/sdkref/latest/guide/feature-assume-role-credentials.html</a></li>
+        <li id='ref-9'>SPIFFE project, <em>JWT-SVID</em>, SPIFFE standards. <a href='https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md'>https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md</a></li>
+        <li id='ref-10'>Kubernetes project, <em>Projected Volumes</em>, Kubernetes documentation. <a href='https://kubernetes.io/docs/concepts/storage/projected-volumes/'>https://kubernetes.io/docs/concepts/storage/projected-volumes/</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>
+
+  <br />
+
+  <div id="fade" class="black_overlay"></div><!-- Optional JavaScript -->
+  <!-- jQuery first, then Popper.js, then Bootstrap JS -->
+  <script src="https://code.jquery.com/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous" type="text/javascript"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.14.7/umd/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous" type="text/javascript"></script>
+  <!-- <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script> -->
+  <!--
+      <script src="/assets/js/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous"></script>
+      <script src="/assets/js/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous"></script>
+    -->
+  <script src="/assets/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script>
+</body>
+
+</html>

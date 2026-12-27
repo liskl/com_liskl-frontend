@@ -1,0 +1,163 @@
+<!-- title: Keycloak Single Sign-On for Grafana and OpenBao, with Passkey Enrollment -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 4 of 10</p>
+      </div>
+      <h2 style='border:0;color:black;font-size:190%;'>Keycloak Single Sign-On for Grafana and OpenBao, with Passkey Enrollment</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed May 2026 &middot; Written December 2026</p>
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A small Kubernetes homelab needs one place where people sign in, and a separate way for workloads to prove who they are. This paper records work completed on 10 May 2026, when an OpenID Connect identity provider (Keycloak, run by its operator) was placed in front of two human-facing services, Grafana and OpenBao. Workloads keep their SPIFFE/SPIRE identities, and OpenBao trusts the human and workload issuers on separate authentication mounts. The one human account enrolled a passkey in the identity provider's console. Passkey login is recorded for a later consumer, and Grafana and OpenBao logins were verified the same day without recording the authenticator. The tracking epic took five hours and two minutes from filing to closing. The results come from one cluster, one operator and one user, read from commit times and tracker records. A replication section explains how to rebuild the design and how to tell a working stage from one that only looks as if it works.</p>
+        <p class='keywords'><strong>Keywords:</strong> OpenID Connect, Keycloak, WebAuthn, passkeys, OpenBao, Grafana, workload identity, SPIFFE, build-time configuration</p>
+      </div>
+      <h2 id='premise'>1. Premise</h2>
+      <p>The problem is ordinary. A homelab runs several web interfaces and a secrets store, and each tends to acquire its own local accounts and recovery story. The secrets store was the sharpest case: its human access path was a root token, which is fine for one afternoon and a poor habit after that.</p>
+      <p>It is worth solving at home scale because one identity provider costs once, and each later service becomes a configuration change instead of a new password store. A homelab is also a cheap place to meet the failure modes that larger organisations meet, as long as the blast radius is small enough to rebuild.</p>
+      <p>The central hypothesis is this: human identity and workload identity can share an operator's secrets store without sharing a trust root, provided each issuer has its own authentication mount and the two never federate. The reader who follows the replication section should end with an identity provider that signs a human in with a passkey, an OpenBao mount that accepts that human's token, a workload path that still works with its own issuer, and a set of checks that would show each of these failing.</p>
+      <h2 id='background'>2. Background</h2>
+      <p>OpenID Connect gives a relying party an identity token signed by an issuer. The subject claim is locally unique within that issuer and never reassigned, at most 255 ASCII characters<a href='#ref-7'>[7]</a>. A relying party that trusts two issuers must key identities by issuer and subject together.</p>
+      <p>A passkey is a WebAuthn credential. A discoverable (resident) credential can be used without first naming a credential identifier, so the login page needs no username. User verification is a separate property: the authenticator checks the user locally, by PIN or biometric, before signing<a href='#ref-3'>[3]</a>. The identity provider's policy decides which of these a login requires.</p>
+      <p>OpenBao's JWT auth method is configured with a discovery URL. At login it fetches signing keys from that document and verifies the token. A role names the user claim and may bind the audience<a href='#ref-4'>[4]</a>.</p>
+      <p>Grafana's generic OAuth supports PKCE, an automatic redirect to the provider, and a JMESPath role expression evaluated against the token claims<a href='#ref-5'>[5]</a>.</p>
+      <p>SPIFFE gives each workload a short-lived JWT-SVID whose subject is the workload's SPIFFE identifier. A recipient must reject a token whose audience is missing or does not name it<a href='#ref-6'>[6]</a>. That check stops a token issued for one service from being accepted by another.</p>
+      <h2 id='design'>3. System Design</h2>
+      <p>Workloads and humans each get an issuer, and OpenBao accepts both on separate authentication mounts. There is no federation between them. The identity provider does not issue SPIFFE identities, and SPIRE does not authenticate people. The shape of the system fits in a sentence: a browser reaches the identity provider and gets an OIDC token that OpenBao accepts on one mount, while a pod gets a JWT-SVID from SPIRE that OpenBao accepts on another.</p>
+      <p>The reasons were concrete. SPIRE stays the root of trust for workloads, so a compromised identity provider cannot issue a backup workload its identity. Each issuer can fail without taking the other down. Exchanging a human's token for a workload token was deferred, because it adds a second trust decision to every call and nothing here needed it yet.</p>
+      <p>The identity provider runs as two replicas from the upstream operator, with a dedicated PostgreSQL instance. The overlay is plain kustomize applied by the GitOps controller, client secrets are stored encrypted in the repository, and the public hostname is an ordinary HTTPS listener on the existing gateway.</p>
+      <p>Each consumer is a separate OIDC client. That is more work per consumer, but a leaked client secret then affects one consumer, and each redirect URI is exact.</p>
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The work was tracked as one epic with child issues, each merged as one or more reviewed changes. The sequence on the day was:</p>
+      <ul class='points'>
+        <li><strong>Operator and database.</strong> The vendored operator manifests and a separate database stateful set were applied. Two hotfixes followed: a namespace the upstream manifests omit, and removal of a restricted pod-security label that the upstream operator pod and the database's permission-fixing init container do not satisfy.</li>
+        <li><strong>Grafana as the first consumer.</strong> Four changes. The redirect URI first defaulted to localhost because the root URL was unset, so the provider rejected it. Auto login was enabled and the local form hidden.</li>
+        <li><strong>OpenBao.</strong> A second JWT mount for human tokens, beside the mount for workload tokens.</li>
+        <li><strong>Backup and runbook.</strong> A nightly database dump and a runbook for enrolling users and recovering a lost passkey.</li>
+      </ul>
+      <p>The passkey was enrolled by hand in the console. The required actions were a password update, a one-time password, and a passwordless WebAuthn registration, under a policy requiring discoverable credentials and user verification<a href='#ref-3'>[3]</a>. These settings live in the provider's database, so they can be checked only by logging in.</p>
+      <h3>4.1 The mechanism that matters most: build-time versus startup options</h3>
+      <p>The cluster runs a small custom image built from the same upstream tag, with the login theme added, and the operator starts it with the optimized flag. Keycloak splits configuration into build options, consumed by the build command, and startup options<a href='#ref-1'>[1]</a>. The upstream container guide recommends running the build inside the image build<a href='#ref-2'>[2]</a>.</p>
+      <p>The build persists the values it was given. At start, the optimized server compares the values the operator passes with the persisted ones. A difference makes it exit with code 2 and name the options, and the pod crash-loops.</p>
+      <p>Three traps came from this:</p>
+      <ul class='points'>
+        <li><strong>A missing build step.</strong> The image started with the optimized flag but no build had run, so no persisted build existed to match.</li>
+        <li><strong>A mismatched value.</strong> The database vendor and health-check flag were not baked, so the server saw values the build had not recorded. Baking the same values the operator passes fixed it. The only evidence was an exit code and one log line.</li>
+        <li><strong>A runtime setting for a build option.</strong> Metrics were first enabled on the custom resource, which crashed the rollout. The fix was to bake the option into the image. The same rule applies to telemetry options and to the enabled-features list, which must match the build exactly, in order.</li>
+      </ul>
+      <p>Classify each option before setting it, using the build-options list in the reference<a href='#ref-1'>[1]</a>. Build options go in the image, not on the resource. The upstream table did not settle every case for this release, so the repository records the classification beside each value.</p>
+      <h2 id='results'>5. Results</h2>
+      <p>Figure 1 shows when each phase of the day completed, from commit times. Table 1 gives durations. Each is one run on one cluster.</p>
+      <figure>
+        <svg viewBox='0 0 760 330' role='img' aria-label='Timeline of the 10 May 2026 work from 09:00 to 23:00'>
+          <text x='12' y='24' class='muted'>Phase</text>
+          <text x='12' y='68'>Identity provider</text>
+          <rect class='bar' x='185' y='52' width='30' height='22' rx='3'/>
+          <text x='12' y='104'>Grafana OIDC</text>
+          <rect class='bar' x='295' y='88' width='20' height='22' rx='3'/>
+          <text x='12' y='140'>OpenBao + backup</text>
+          <rect class='bar' x='363' y='124' width='22' height='22' rx='3'/>
+          <text x='12' y='176'>MinIO attempt</text>
+          <rect class='bar2' x='392' y='160' width='53' height='22' rx='3'/>
+          <text x='12' y='212'>Auth front door</text>
+          <rect class='bar2' x='482' y='196' width='17' height='22' rx='3'/>
+          <text x='12' y='248'>Image build fixes</text>
+          <rect class='bar' x='557' y='232' width='16' height='22' rx='3'/>
+          <text x='12' y='284'>Passkey button CSS</text>
+          <rect class='accent' x='711' y='268' width='6' height='22' rx='1'/>
+          <line class='line' x1='170' y1='300' x2='740' y2='300'/>
+          <line class='line' x1='170' y1='296' x2='170' y2='304'/>
+          <line class='line' x1='292' y1='296' x2='292' y2='304'/>
+          <line class='line' x1='414' y1='296' x2='414' y2='304'/>
+          <line class='line' x1='536' y1='296' x2='536' y2='304'/>
+          <line class='line' x1='658' y1='296' x2='658' y2='304'/>
+          <text x='170' y='318' text-anchor='middle'>09:00</text>
+          <text x='292' y='318' text-anchor='middle'>12:00</text>
+          <text x='414' y='318' text-anchor='middle'>15:00</text>
+          <text x='536' y='318' text-anchor='middle'>18:00</text>
+          <text x='658' y='318' text-anchor='middle'>21:00</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> Commit times for each phase of 10 May 2026, local time. Solid bars are merged changes. Orange bars are the MinIO attempt, which was reverted, and the interim proxy, which was replaced within the hour. The single marker is a later CSS change to the passkey button.</figcaption>
+      </figure>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Measured durations from commit times on 10 May 2026. One cluster, one run.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Start</th><th class='num'>End</th><th class='num'>Duration</th></tr></thead>
+          <tbody>
+            <tr><td>Tracking epic, filed to closed</td><td class='num'>09:22</td><td class='num'>14:24</td><td class='num'>5 h 02 min</td></tr>
+            <tr><td>Grafana OIDC, four changes</td><td class='num'>12:04</td><td class='num'>12:33</td><td class='num'>29 min</td></tr>
+            <tr><td>Image build-time fixes, three changes</td><td class='num'>18:31</td><td class='num'>18:55</td><td class='num'>24 min</td></tr>
+            <tr><td>MinIO console attempt, six changes and revert</td><td class='num'>14:27</td><td class='num'>15:45</td><td class='num'>78 min</td></tr>
+            <tr><td>Interim proxy, before replacement</td><td class='num'>16:40</td><td class='num'>16:56</td><td class='num'>16 min</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Login was verified the same day for Grafana, with the provider's page as the only entry, and for OpenBao through the command line and the web interface. The tracker does not record which authenticator was used, so this paper does not claim either check used a passkey.</p>
+      <p>Passkey login is recorded in July 2026, for a password manager deployed against the same identity provider, where the owner confirmed a passkey sign-in end to end. Enrollment of a passkey for the one account is recorded for 10 May. Section 7.1 lists the missing detail for the earlier consumers as a limitation.</p>
+      <p>Later changes matter for anyone who copies the design. The provider moved to 26.7.0 in August and 26.8.0 on 2 October 2026. The 26.8.0 upgrade caused one incident: the operator and its telemetry sidecar, under a CPU limit too low for their start-up time, failed the upstream 35 second startup probe. The failure threshold was raised to 30, and the server was unaffected. In August the operator got a scoped service account, because the bootstrap administrator from installation had expired.</p>
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p>This section explains how to rebuild the same shape on your own cluster, in the order the work has to happen. It is not a runbook. The upstream documents hold the exact commands and field names for each version, and they change between releases. What follows is distilled from one cluster. It has not been rehearsed as a standalone procedure, so try it on something disposable before you put a service you depend on behind it.</p>
+      <h3>6.1 Prerequisites</h3>
+      <p>The system ran on a three-node K3s cluster with a GitOps controller, a PostgreSQL-compatible database, a gateway that terminates TLS for the identity hostname, Keycloak 26 with its matching operator, OpenBao with its JWT auth method, Grafana and SPIRE. The Keycloak steps are specific to the 26 series. A reader should know kustomize, the OIDC terms issuer, subject, audience and redirect URI, and how to run an operator CLI. The smallest setup that should still work is one identity provider instance, one database, one OpenBao mount and Grafana, without SPIRE or backups. That reduction has not been tested as such.</p>
+      <h3>6.2 Install the operator and the database</h3>
+      <p>Install the operator at a pinned version and confirm its custom resource definitions exist before creating anything that uses them. The operator is the only component that reconciles the identity provider's custom resource, so a half-applied install can look healthy while doing nothing. Provision the database next, in the same namespace, and hold its credentials in a Secret the custom resource can reference by name. The operator does not create the database and will crash-loop if the references do not resolve. A useful check is a connection from a throwaway pod that uses the same service account and network policy the identity provider will use. A false pass is a connection from a pod with looser rules. Back out by deleting the test pod, and never delete the database to retry, because its volume holds the realm state once users exist.</p>
+      <h3>6.3 Build the server image with the build step</h3>
+      <p>The image is the step that cost the most time in this work. The operator starts the server with the optimized flag, which expects an image whose build has already run, and the server compares the values recorded by that build with the values the operator passes at start. Run the build in a builder stage with the same database vendor and health-check value the custom resource will use, then copy the result into the final stage. Pin the upstream image by digest as well as by tag, because an upstream tag can be re-pushed. Any option the upstream reference classifies as a build option<a href='#ref-1'>[1]</a> must be decided here, and the container guide describes the build step as the part that saves time on each start<a href='#ref-2'>[2]</a>. A false pass is an image that starts when you test it by hand with one set of flags while the operator uses another. Check the restart count and the replacement pod's exit code after a rollout, not the first start. Back out by pointing the custom resource at the recorded previous digest.</p>
+      <h3>6.4 Declare the instance and create the first administrator</h3>
+      <p>Declare the identity provider with its database references, public hostname and image, and keep the replica count at one until the first login works. Once the custom resource reports ready, the operator creates a bootstrap administrator Secret named from the custom resource<a href='#ref-8'>[8]</a>. Use it once to create a permanent administrator, because the bootstrap account is temporary and expires. A false pass is a console that loads through the gateway while the custom resource still reports not ready. Back out by scaling the instance down, not by deleting the database.</p>
+      <h3>6.5 Set the passkey policy and the required actions</h3>
+      <p>In a new realm for people, set the required actions for a new user to a password update, a one-time password, and a passwordless WebAuthn registration. Then set the passwordless WebAuthn policy so credentials are discoverable and user verification is required. A discoverable credential lets a login page offer a passkey without a username, and user verification makes the authenticator check the user locally before it signs<a href='#ref-3'>[3]</a>. The policy lives in the provider's database, so only a human login verifies it. Enroll a passkey for a test user in a real browser, then log in again. The expected result is a login that asks for the passkey and nothing else. A false pass is a second login that succeeds with a password because the fallback was never removed for that user. Back out by removing the test user's credentials in the console.</p>
+      <h3>6.6 Register the consumer client and wire Grafana</h3>
+      <p>Register one confidential client per consumer, using the authorization code flow with PKCE, one exact redirect URI for its callback path, and a post-logout redirect. Exact URIs matter because a near-match is rejected at login with a generic error. Point Grafana at the provider through the generic OAuth settings<a href='#ref-5'>[5]</a>. Two settings decide whether it works. The root URL must be set, or Grafana builds its redirect URI from a localhost default and the provider rejects it. The role expression is evaluated on every login, so it must map only to roles you intend. Auto login removes the local form, so confirm the local admin path first. The admin password in the chart values is seeded into the database only on first boot, so changing it in git later does not change the database. The check is a fresh private browser window that is redirected to the provider and returns with a session. A false pass is a cookie left from an earlier attempt. Back out by restoring the login form.</p>
+      <h3>6.7 Mount the identity provider on OpenBao</h3>
+      <p>Enable a second JWT auth mount for human tokens, separate from the mount that trusts workload identities, and point it at the provider's discovery document with a client. OpenBao fetches signing keys from that document at login, so the URL must resolve and answer from inside the cluster. Create a role that names the user claim, binds the audience to the client, and attaches a narrow policy, widening it only when a real task needs more. The audience binding matters most, because without it a token meant for another audience can log in. The check is a command-line OIDC login that returns a token whose identity is the test user and whose policies are the ones attached. A false pass is a login that succeeds with a root token left from an earlier test, so read the token's policies. Also present a token with a wrong audience and expect rejection. Back out by disabling the role rather than unmounting, and confirm that you still hold a tested emergency way in before you change anything.</p>
+      <h3>6.8 Verify each stage before the next</h3>
+      <p>Run each check when its stage completes, because a later success can hide an earlier failure. The discovery document should be fetched from inside the cluster and from outside it, since the consumers resolve the public name the same way the outside does. Each check is the only evidence that its stage reached the state it claims.</p>
+      <h3>6.9 Back-out and safe-stop advice</h3>
+      <p>Four things can lose data or access, so take them in this order. Dump the identity database and restore the dump into a scratch database once before changing the realm, the operator or the image. Before an operator or server upgrade, scale the operator to zero so an old operator and a new custom resource do not reconcile the same objects. Keep a local administrator path that does not depend on the provider, and test it before you need it, because the bootstrap Secret expires. Never delete a mount or a realm to test a change. Disable the role or the client instead.</p>
+      <h3>6.10 Extensions and open questions</h3>
+      <ul class='points'>
+        <li>Time a build-option change against a runtime-option change on a clean cluster. The paper gives merge times, not rollout times.</li>
+        <li>Compare one shared client against one client per consumer, counting the changes a credential rotation needs.</li>
+        <li>Decide whether exchanging a human's token for a workload token is needed for any real workflow, and measure the latency it adds.</li>
+        <li>Measure a human login through the OpenBao browser flow against the command-line flow from the same network position.</li>
+      </ul>
+      <h3>6.11 Steps not verified against a source</h3>
+      <p>The following were not checked against a fetched upstream page for the version named, and a reader should confirm them before relying on them: the exact labels of the WebAuthn policy controls in the administration console, the mapping from generic OAuth option names to environment variables, the exact operator install location for the pinned version, and the field set of a browser-flow role in the JWT method, which the upstream example did not show. Each is named where it appears in the prose above.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The protocol took less time than the configuration around it. Both faults in the operator install surfaced only when the reconciler applied the manifests. A clean local kustomize build proves the output renders, not that the cluster accepts it.</p>
+      <p>The MinIO console attempt is the clearest negative result. Six changes wired the provider into the object store's console, and all were reverted the same afternoon. The upstream community edition had removed console single sign-on, the repository was archived, and the community forks never populated the provider list they read. The lesson is that an integration is only as available as the upstream code path that consumes it. Checking that path first would have saved the afternoon.</p>
+      <p>The build-time rule cost the most time after the first day. The failure appears only at pod start, as an exit code. The useful habit is to classify every option before setting it, and to treat the image and the custom resource as one configuration with two halves.</p>
+      <p>The design depends on the audience check. A mismatch returns a generic authentication error, which is hard to diagnose, so the repository records each role's audience beside the role.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <ul class='points'>
+        <li>One cluster, one identity provider pair, and one human account. The timings are commit times on one day, not a benchmark. Durations include review and waiting, not compute time.</li>
+        <li>The passkey claim covers enrollment and a later consumer's login. The authenticator used for the May Grafana and OpenBao logins is not recorded.</li>
+        <li>Some identity configuration is set through the provider's administration console rather than declared in the repository. It cannot be reviewed from code and is checked only by logging in.</li>
+        <li>With one human account, this work says nothing about authorization across several people. Role design for a team is a separate problem.</li>
+        <li>A merged change is not the same as a change running in the cluster. The repository checks running state separately, and this paper's timings come from merges.</li>
+      </ul>
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>On one day the cluster gained a single identity provider for humans, two consumers that use it, and a human login path into its secrets store that does not depend on a root token. Humans and workloads keep separate issuers, so neither can mint the other's identities. The measured cost sat in build-time configuration of the optimized image and in an upstream console dead end, not in the protocol. Passkey enrollment is recorded, and a passkey login is recorded for a later consumer. What remains to be tested is how well the arrangement holds for more than one person.</p>
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Keycloak Project, <em>Configuring Keycloak</em>, build options and configuration options. <a href='https://www.keycloak.org/server/configuration'>https://www.keycloak.org/server/configuration</a></li>
+        <li id='ref-2'>Keycloak Project, <em>Running Keycloak in a container</em>, pre-building the image with the build step. <a href='https://www.keycloak.org/server/containers'>https://www.keycloak.org/server/containers</a></li>
+        <li id='ref-3'>W3C, <em>Web Authentication: An API for accessing Public Key Credentials, Level 3</em>, discoverable credentials and user verification. <a href='https://www.w3.org/TR/webauthn-3/'>https://www.w3.org/TR/webauthn-3/</a></li>
+        <li id='ref-4'>OpenBao Project, <em>JWT / OIDC auth method</em>, discovery URL, bound audiences, user claim, and browser login. <a href='https://openbao.org/docs/auth/jwt/'>https://openbao.org/docs/auth/jwt/</a></li>
+        <li id='ref-5'>Grafana Labs, <em>Generic OAuth authentication</em>, auto login, role attribute path, and PKCE. <a href='https://grafana.com/docs/grafana/latest/setup-grafana/configure-security/configure-authentication/generic-oauth/'>https://grafana.com/docs/grafana/latest/setup-grafana/configure-security/configure-authentication/generic-oauth/</a></li>
+        <li id='ref-6'>SPIFFE Project, <em>JWT-SVID standard</em>, subject and audience requirements. <a href='https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md'>https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md</a></li>
+        <li id='ref-7'>N. Sakimura et al., <em>OpenID Connect Core 1.0</em>, subject identifier. OpenID Foundation. <a href='https://openid.net/specs/openid-connect-core-1_0.html'>https://openid.net/specs/openid-connect-core-1_0.html</a></li>
+        <li id='ref-8'>Keycloak Project, <em>Basic deployment with the Keycloak Operator</em>, custom resource shape and bootstrap administrator Secret. <a href='https://www.keycloak.org/operator/basic-deployment'>https://www.keycloak.org/operator/basic-deployment</a></li>
+      </ol>
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>
