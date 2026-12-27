@@ -25,6 +25,7 @@ cd src && ./generate_site.sh   # must run from src/, it uses relative paths
 docker compose up --build      # then open http://localhost:8080
 ```
 
+- `generate_site.sh` adds a hash of each stylesheet to its link (`main.css?v=...`), so rebuild after editing `site/assets/css/` too, or returning visitors keep the old styles. The `.paper svg` rules are in both `main.css` (screen) and `print.css`.
 - CI never runs `generate_site.sh`. The image ships whatever `site/` holds in git, so rebuild after every template change and commit the template and the regenerated HTML together.
 - `header.tmpl` is only the `<head>` (stylesheets, the AdSense script) and the opening `<body>`. `footer.tmpl` holds the JS includes and closing tags. The visible page header (name plus social icons) is not shared: each page template starts with its own copy.
 
