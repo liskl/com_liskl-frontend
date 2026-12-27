@@ -35,6 +35,13 @@ docker compose up --build      # then open http://localhost:8080
 - **Social links** live in the header block at the top of `index.tmpl`, `server.tmpl`, `powerwall.tmpl`, `email.tmpl` and `gallery-liskl-networks-datacenter.tmpl`, so a change means editing all five. Only `index.tmpl` has the X icon. Profiles: `https://www.linkedin.com/in/liskl`, `https://github.com/liskl`, `https://x.com/loren_lisk`. Icons are 32x32 PNGs in `site/assets/img/` (`linkedin-logo.png`, `github-logo.png`, `x-logo.png`).
 - **References** (`#references` in `index.tmpl`) are inline HTML: one `recommend-N` modal per person, highest N first. `site/recommendations.json` holds the same recommendations as data, but no page loads it. Update both when adding one so they don't drift.
 
+## Homelab page (`src/server.tmpl`)
+
+Styles are the `.lab` rules in `main.css`. Headings use the self-hosted Saira Semi Condensed in `site/assets/fonts/`.
+
+- **Photos** sit in `.line` rows of two to four. Each `<figure>` carries its width divided by height as `--r`, which keeps a row at one height and full width. Landscape photos also get `class='wide'`, so they span both columns on a phone.
+- **The row of racks** at the top uses 340x780 crops in `site/assets/img/homelab/row/`, each linking to a section of the page.
+
 ## Papers (`src/papers/*.tmpl`)
 
 Whitepaper-style write-ups of finished homelab work, linked from Completed Projects. `generate_site.sh` builds every `src/papers/<slug>.tmpl` into `site/papers/<slug>.html` and takes the page `<title>` from the template's first line, `<!-- title: ... -->`. To add one, copy an existing paper and link it from `index.tmpl`.

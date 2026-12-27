@@ -26,3 +26,7 @@ a:visited:after{content:" (" attr(href) ") ";font-size:70%;}
 .paper svg .line{fill:none;stroke:#555;stroke-width:1.4;}
 .paper svg .bar{fill:#2c5282;}
 .paper svg .bar2{fill:#b7791f;}
+.lab .aisle{display:none;}
+.lab .line{display:flex;gap:10px;margin:10px 0;}
+.lab figure{flex:var(--r) 1 0;min-width:0;margin:0;break-inside:avoid;}
+.lab img{max-width:100%;height:auto;}
