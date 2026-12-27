@@ -70,10 +70,40 @@
 
       <ul>
         <li>
+          <strong><a href="/server.html">Homelab</a> Infrastructure</strong>
+
+          <ul class="sub">
+            <li class="sub">Moved Kubernetes upgrades into git, with version-pinned plans that roll K3s across all three nodes - Dec 2026</li>
+            <li class="sub">Deployed kagent, a Kubernetes-native AI agent platform, with its agents sandboxed and its UI behind single sign-on - Nov 2026</li>
+            <li class="sub">Moved seven Postgres clusters to continuous archiving with point-in-time recovery, each proved with a restore drill - Aug 2026</li>
+            <li class="sub">Rewired all three nodes onto bonded 10&nbsp;Gb fiber and pulled the copper - Jul 2026</li>
+            <li class="sub">Moved MinIO and Minecraft storage off a single node's disk and onto TrueNAS over iSCSI - May 2026</li>
+            <li class="sub">Moved liskl.com off AWS and onto the cluster - May 2026</li>
+            <li class="sub">Set up Keycloak single sign-on with passkeys, starting with Grafana and OpenBao - May 2026</li>
+            <li class="sub">Built backup jobs with no stored passwords, trading short-lived SPIFFE workload identities for storage access - May 2026</li>
+            <li class="sub">Put the cluster under Flux GitOps, so a merge to git is the deploy - Feb 2026</li>
+            <li class="sub">Built the observability stack: metrics, logs, traces and continuous profiling in Grafana - Jan 2026</li>
+          </ul>
+        </li>
+        <li>
+          <strong>Homelab Apps</strong>
+
+          <ul class="sub">
+            <li class="sub"><a href="https://k8s-notes.home.liskl.com/">Kubernetes Notes</a>, a hand-drawn style Kubernetes notebook - Oct 2026</li>
+            <li class="sub"><a href="/video-ingestion.html">Video Ingestion System</a>, a distributed AV1 transcoding pipeline in Go - May 2026</li>
+            <li class="sub"><a href="/plex-db-analyzer.html">plex-db-analyzer</a>, rewritten from a Node.js monolith into event-driven Go services - May 2026</li>
+            <li class="sub"><a href="https://status.home.liskl.com/">Cluster status page</a>, backed by a Go API over Prometheus and Kubernetes - May 2026</li>
+            <li class="sub"><a href="/shard.html">Shard</a>, a git-backed markdown notes service - Feb 2026</li>
+            <li class="sub"><a href="/storage-inventory.html">Storage inventory</a>, an app for tracking what is in which bin using NFC tags - Jan 2026</li>
+            <li class="sub"><a href="/flashpaper.html">FlashPaper</a>, a self-destructing encrypted pastebin in Go - Dec 2025</li>
+            <li class="sub"><a href="https://furious-fruits.home.liskl.com/">Furious Fruits</a>, my 2013 HTML5 tutorial game, back online - Dec 2025</li>
+          </ul>
+        </li>
+        <li>
           <strong>Scripting</strong>
 
           <ul class="sub">
-            <li class="sub"><a href="http://forum.wdlxtv.com/viewtopic.php?f=49&amp;t=1702&amp;p=13787">UMSP Revision3 wdlxtv script.</a> - wdlxtv.org (commited on Wed Sept 29 2010)</li>
+            <li class="sub"><a href="http://forum.wdlxtv.com/viewtopic.php?f=49&amp;t=1702&amp;p=13787">UMSP Revision3 wdlxtv script.</a> - wdlxtv.org (committed on Wed Sept 29 2010)</li>
           </ul>
         </li>
         <li>
