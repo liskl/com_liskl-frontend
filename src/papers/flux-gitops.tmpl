@@ -1,0 +1,187 @@
+<!-- title: Putting a Home Cluster Under Flux GitOps: Measured Conversion, Keyless Decryption and Where the Merge Is Not the Deploy -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 2 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Putting a Home Cluster Under Flux GitOps: Measured Conversion, Keyless Decryption and Where the Merge Is Not the Deploy</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed February 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A K3s home cluster that was deployed by hand with <code>kubectl apply -k</code> was moved under Flux GitOps on 2026-02-06. The commit history records 29 Flux Kustomizations at the end of the conversion, 68.6 minutes after the first service became Flux-managed. Secrets stayed encrypted in git with SOPS and were decrypted in-cluster by the kustomize controller, which obtained short-lived AWS credentials from a local endpoint backed by an X.509 client certificate. The approach works, but the claim "a merge to git is the deploy" is true only for objects inside the reconciled Kustomization tree. The bootstrap root, bot-written image bumps and changes made directly through the Kubernetes API sit outside that rule. Recorded failures show that a reconcile reporting Ready can still leave a cluster unchanged. This is one cluster, converted once, with timings taken from commit timestamps. Reconcile latency was not measured. The paper ends with a guide to repeating the conversion, drawn from this cluster's history and the upstream documentation.</p>
+        <p class='keywords'><strong>Keywords:</strong> GitOps, Flux, Kubernetes, SOPS, workload identity, reconciliation, K3s</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>A home cluster is a small system that is changed by someone with a terminal and no review step. Each change is an <code>apply</code> that no one else sees. The problem this paper addresses is narrower: how to make a merge to a Git branch the only normal way a change reaches a single-operator cluster, and how to keep secrets in that repository without a long-lived cloud key inside the cluster.</p>
+      <p>The central hypothesis is that a Flux controller set reconciling one directory of a Git repository is enough to make the repository the source of truth for a home cluster, provided three conditions hold: every service is a Kustomization with an explicit ordering, secrets are encrypted at rest and decrypted by the controller that applies them, and the controller obtains cloud credentials without a stored key. The hypothesis fails in specific, recognisable places, and those places are the second half of this paper.</p>
+      <p>At the end, a reader who follows section 6 will have a Git repository whose main branch drives a Flux-managed cluster, one SOPS-encrypted Secret applied through the controller, and a test that shows whether a merge changed the cluster or only changed the repository.</p>
+
+      <h2 id='background'>2. Background</h2>
+      <p>Flux is a set of Kubernetes controllers. A source controller polls a Git repository on the interval set in its GitRepository and packages each revision as an artifact<a href='#ref-2'>[2]</a>. A kustomize controller turns a <code>Kustomization</code> object into a build, applies it with server-side apply, waits for health and writes a status condition<a href='#ref-1'>[1]</a>. The OpenGitOps principles name the pattern this paper tests: desired state is declarative, versioned and immutable, pulled by software agents, and continuously reconciled<a href='#ref-7'>[7]</a>.</p>
+      <p>Flux can decrypt SOPS-encrypted Secrets itself, without an additional controller in the cluster, and only at the moment they are deployed<a href='#ref-4'>[4]</a>. SOPS is an editor for encrypted files in YAML, JSON, ENV, INI and binary formats<a href='#ref-11'>[11]</a>. The key question is where the decryption key lives. AWS IAM Roles Anywhere issues temporary credentials in exchange for a signed request made with an X.509 certificate. Its credential helper has a <code>serve</code> mode that exposes an endpoint compatible with the instance metadata service on localhost, and the AWS SDKs read it through an environment variable<a href='#ref-8'>[8]</a>. That is the mechanism this conversion uses.</p>
+      <p>Before the conversion the repository held more than thirty service trees and a written runbook whose standard deploy step was <code>kubectl apply -k</code> against an overlay directory. Secrets were already SOPS-encrypted, but a static cloud access key was used to decrypt them. Nothing in git was reconciled by a controller.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>The design has three layers. The first is a hand-applied root: the Flux operator and the <code>FluxInstance</code> object that asks it to install the Flux controllers and to sync one path of the repository<a href='#ref-6'>[6]</a>. Flux cannot manage its own installation, so this layer stays outside git. The second layer is a directory of Flux Kustomizations, one per service, each pointing at that service's overlay. The third is the decryption path, a sidecar on the kustomize controller that serves short-lived credentials on loopback, plus a certificate issued to that sidecar by the cluster's own certificate authority.</p>
+      <figure>
+        <svg viewBox='0 0 760 270' role='img' aria-label='Reconcile path from the Git main branch through the source and kustomize controllers to cluster state, with the hand-applied root feeding the controllers'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='20' y='40' width='150' height='60' rx='4'/>
+          <text x='95' y='66' text-anchor='middle'>Git main branch</text>
+          <text x='95' y='84' text-anchor='middle' class='muted'>merge is the trigger</text>
+          <rect class='box' x='210' y='40' width='150' height='60' rx='4'/>
+          <text x='285' y='66' text-anchor='middle'>source-controller</text>
+          <text x='285' y='84' text-anchor='middle' class='muted'>polls, packages</text>
+          <rect class='box accent' x='400' y='24' width='170' height='112' rx='4'/>
+          <text x='485' y='50' text-anchor='middle'>kustomize-controller</text>
+          <text x='485' y='72' text-anchor='middle' class='muted'>dependsOn gate</text>
+          <text x='485' y='90' text-anchor='middle' class='muted'>SOPS decrypt</text>
+          <text x='485' y='108' text-anchor='middle' class='muted'>apply, wait, prune</text>
+          <rect class='box' x='610' y='40' width='130' height='60' rx='4'/>
+          <text x='675' y='66' text-anchor='middle'>Cluster state</text>
+          <text x='675' y='84' text-anchor='middle' class='muted'>reverts drift</text>
+          <path class='line' d='M170 70H210' marker-end='url(#arrow)'/>
+          <path class='line' d='M360 70H400' marker-end='url(#arrow)'/>
+          <path class='line' d='M570 70H610' marker-end='url(#arrow)'/>
+          <rect class='box' x='20' y='190' width='300' height='50' rx='4'/>
+          <text x='170' y='212' text-anchor='middle'>Hand-applied root (kubectl apply -k)</text>
+          <text x='170' y='230' text-anchor='middle' class='muted'>FluxInstance and operator</text>
+          <path class='line' d='M320 200H485V138' marker-end='url(#arrow)'/>
+          <text x='400' y='186' text-anchor='middle' class='muted'>installs controllers and sync</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> The reconcile path. Only the Git branch and the hand-applied root sit outside the controller loop, and the root installs the loop. The loop applies everything else.</figcaption>
+      </figure>
+      
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The conversion was done in one sitting, and the commit history records its order. The FluxInstance commit at 11:09:41 installed the operator and the decryption sidecar. The move of the manifest tree followed four minutes later. The first managed service was kube-state-metrics at 11:17:33. Observability, infrastructure and platform layers followed within twelve minutes, and the last four applications were moved at 12:26:07, when the directory held 29 Kustomizations. Two overlay fixes followed within seven minutes. The whole span from the first managed service to the last migration is 68.6 minutes, and from the FluxInstance commit it is 76.4 minutes. Both spans are measured from author timestamps.</p>
+      <p>The order mattered more than the speed. Four conditions set the order, and the sequence below is the one the history shows.</p>
+      <ul class='points'>
+        <li><strong>The controllers exist before any Kustomization.</strong> The operator must reconcile the FluxInstance first. Until then the Kustomization objects are inert and the directory looks applied.</li>
+        <li><strong>The decryption path exists before the first encrypted object.</strong> In this repository the first reconcile of an encrypted object failed until the credential path existed, so the failure surfaced early and blocked only that object.</li>
+        <li><strong>Dependencies gate on Ready, not on existence.</strong> A Kustomization with <code>dependsOn</code> waits until the referenced one reports <code>Ready=True</code><a href='#ref-1'>[1]</a>. Only 7 of the 29 Kustomizations at the end of the conversion declared a dependency.</li>
+        <li><strong>Namespaces are explicit.</strong> Two overlays were corrected by stating a namespace in the overlay rather than relying on a default, which the commit history attributes to Flux's requirement.</li>
+      </ul>
+      <p>The SOPS path produced the most instructive sequence. Four commits between 11:33:54 and 12:11:04 (37.2 minutes) tried three ways of mapping an encrypted multi-key file onto a generated Secret. The first form, <code>envs</code>, expects key=value lines, and the encrypted files were YAML. The revert said so. The working form was one encrypted file per key, referenced with <code>files</code>, and each file was encrypted as binary so that the controller emits the raw value as the Secret data. The lasting rule is that a generated Secret should be verified by decoding its data, because a kustomize build that exits 0 does not prove the value is right. Later, a Secret manifest renamed with the encrypted-file suffix matched the repository's whole-file encryption rule, which encrypted its apiVersion and kind fields. The kustomize build still passed, and only the apply step failed. Naming an encrypted Secret manifest with the suffix used for encrypted data files is a trap, and it is worth a rule of its own.</p>
+      <p>The image automation came eight days later and introduced a second class of change. An image reflector scans a registry, a policy selects a tag, and an automation rewrites a marker comment in the manifest and commits the result to the branch it checked out<a href='#ref-3'>[3]</a>. Two traps appeared in this layer. The first is that a marker inside a block scalar, such as an embedded patch, is plain text to the setter, so the bot never updates it. The second is that the automation lists policies only in its own namespace, so a marker in another namespace is silently ignored. The second trap cost five weeks of bot silence in 2026, described in section 5.</p>
+      <p>Pruning is the last mechanism. With <code>prune: true</code>, a resource removed from the build is deleted from the cluster in the next reconcile. Renaming a resource is therefore a deletion followed by a creation, and a namespace owned by one Kustomization is removed with it.</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>Every number comes from commit timestamps, Kustomization files at a commit, or the repository head. Figure 2 shows the monthly bot commits.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Conversion measures from commit history. One homelab, one conversion, one operator. Times are author timestamps, local time.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Value</th><th>Source and condition</th></tr></thead>
+          <tbody>
+            <tr><td>First Flux-managed service to last migration</td><td class='num'>68.6 min</td><td>11:17:33 to 12:26:07, 2026-02-06</td></tr>
+            <tr><td>FluxInstance commit to last migration</td><td class='num'>76.4 min</td><td>11:09:41 to 12:26:07, 2026-02-06</td></tr>
+            <tr><td>Commits on main in the conversion window</td><td class='num'>12</td><td>11:09 to 12:27, including the FluxInstance and SOPS series</td></tr>
+            <tr><td>SOPS encryption series</td><td class='num'>4 commits, 37.2 min</td><td>11:33:54 to 12:11:04</td></tr>
+            <tr><td>Kustomizations at end of conversion</td><td class='num'>29</td><td>Files at the conversion's final commit, counted by grep</td></tr>
+            <tr><td>Of which declare dependsOn</td><td class='num'>7</td><td>Same grep, at the same commit</td></tr>
+            <tr><td>Of which use decryption provider sops</td><td class='num'>2</td><td>Same grep, at the same commit</td></tr>
+            <tr><td>Kustomization files at repository head</td><td class='num'>86</td><td>Head as of 2026-12-27, grep for the Flux API version</td></tr>
+            <tr><td>Decrypting Kustomizations at head</td><td class='num'>28</td><td>Head as of 2026-12-27, grep for the provider line</td></tr>
+            <tr><td>Bot commits on main since February</td><td class='num'>208</td><td>Author name Flux Bot, through 2026-12-27</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <figure>
+        <svg viewBox='0 0 760 230' role='img' aria-label='Bar chart of Flux Bot commits to main per month from February to December 2026, with June at zero and October the highest at 89'>
+          <line class='line' x1='40' y1='180' x2='730' y2='180'/>
+          <rect class='bar' x='50' y='161.5' width='38' height='18.5'/><text x='69' y='156' text-anchor='middle'>11</text><text x='69' y='198' text-anchor='middle'>Feb</text>
+          <rect class='bar' x='112' y='164.8' width='38' height='15.2'/><text x='131' y='159' text-anchor='middle'>9</text><text x='131' y='198' text-anchor='middle'>Mar</text>
+          <rect class='bar' x='174' y='174.9' width='38' height='5.1'/><text x='193' y='169' text-anchor='middle'>3</text><text x='193' y='198' text-anchor='middle'>Apr</text>
+          <rect class='bar' x='236' y='141.2' width='38' height='38.8'/><text x='255' y='136' text-anchor='middle'>23</text><text x='255' y='198' text-anchor='middle'>May</text>
+          <line class='line' x1='298' y1='180' x2='336' y2='180'/><text x='317' y='174' text-anchor='middle'>0</text><text x='317' y='198' text-anchor='middle'>Jun</text>
+          <rect class='bar' x='360' y='174.9' width='38' height='5.1'/><text x='379' y='169' text-anchor='middle'>3</text><text x='379' y='198' text-anchor='middle'>Jul</text>
+          <rect class='bar' x='422' y='174.9' width='38' height='5.1'/><text x='441' y='169' text-anchor='middle'>3</text><text x='441' y='198' text-anchor='middle'>Aug</text>
+          <rect class='bar' x='484' y='176.6' width='38' height='3.4'/><text x='503' y='171' text-anchor='middle'>2</text><text x='503' y='198' text-anchor='middle'>Sep</text>
+          <rect class='bar' x='546' y='30' width='38' height='150'/><text x='565' y='24' text-anchor='middle'>89</text><text x='565' y='198' text-anchor='middle'>Oct</text>
+          <rect class='bar' x='608' y='102.5' width='38' height='77.5'/><text x='627' y='96' text-anchor='middle'>46</text><text x='627' y='198' text-anchor='middle'>Nov</text>
+          <rect class='bar' x='670' y='148' width='38' height='32'/><text x='689' y='142' text-anchor='middle'>19</text><text x='689' y='198' text-anchor='middle'>Dec</text>
+        </svg>
+        <figcaption><strong>Figure 2.</strong> Flux Bot commits to the main branch per month, 2026. December runs to the 27th. The automation pushes to main directly, so none of these commits went through a pull request.</figcaption>
+      </figure>
+      <p>Table 2 tests the claim in the title. "A merge to git is the deploy" holds for every object in the reconciled tree, and the table records where it does not.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 2.</strong> Where a merge to main is not the deploy, as recorded in the repository at head.</caption>
+          <thead><tr><th>Path to a change</th><th>Why it bypasses the merge</th></tr></thead>
+          <tbody>
+            <tr><td>Bootstrap root (operator, FluxInstance)</td><td>Flux cannot manage its own installer; applied with kubectl</td></tr>
+            <tr><td>Image pin inside a patch block</td><td>Image automation cannot reach a marker inside a block scalar</td></tr>
+            <tr><td>Image bumps</td><td>Committed by the bot straight to main, with no pull request</td></tr>
+            <tr><td>Changes in other repositories</td><td>Delivered by their own GitRepository, so the merge is elsewhere</td></tr>
+            <tr><td>Changes made directly through the Kubernetes API</td><td>Applied outside git, and reverted at the next reconcile if they conflict with an owning Kustomization</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Between late May and early July 2026 the bot made no commits for about five weeks. The cause was a refactor that moved image policies into consumer namespaces, after which the automation listed policies only in its own namespace. The bot had reported no error, and the stall was visible only as the absence of commits. The fix was one automation per marker namespace, verified against the controller source. The second result is a failure in which the reconciler said Ready and the cluster did not change. In September 2026 a Kubernetes minor upgrade changed how the API server estimates validation cost, and a controller's resource definitions were rejected in server-side dry run. Twelve dependent Kustomizations were blocked. The post-upgrade check had reported all of them as Ready, because Flux re-validates a manifest only when it next applies it. The fix was a newer controller release, validated with a dry run of every definition. Ready is a statement about the last apply, not about the current API server.</p>
+      <p>A third result concerns ownership. A gateway controller had created proxy objects that carried an owner reference to the gateway. Snapshots of those objects had been committed to git since the early history of the repository. Each reconcile re-applied the stale copies, and the controller rewrote them back, so the Deployment's revision counter reached 5188 before anyone looked. Owner references mean that the garbage collector removes dependents when their owner goes away<a href='#ref-9'>[9]</a>, and the same metadata makes a dependent controlled by another manager. Server-side apply records each manager's fields and turns a conflicting write into an explicit ownership transfer<a href='#ref-10'>[10]</a>. Git should not hold objects that another controller owns.</p>
+
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p>The work has to happen in a fixed order, and the reasons for that order are the most useful part of this section. Exact flags change between releases, so this section gives none. Upstream documentation has them for each version<a href='#ref-5'>[5]</a><a href='#ref-6'>[6]</a>.</p>
+      <h3>6.1 Prerequisites and the smallest useful setup</h3>
+      <p>This section is distilled from one cluster. It has not been rehearsed as a standalone procedure, so try it on a disposable cluster first. The step that can destroy data is pruning: an object that drops out of the build is deleted, and a volume claim that goes with it may take its volume too.</p>
+      <p>You need a Kubernetes cluster you can administer, a Git repository with a main branch the cluster can reach, a Flux command-line client matched to the controller version you install, and working knowledge of kustomize overlays. For the encryption half you also need SOPS and a key the controller can read. This paper used a K3s cluster. The smallest setup that still exercises the mechanism is one repository, one namespace and one encrypted Secret on a single node. That smaller form has not been run as a unit. The reconcile loop was run on the real cluster, and the encryption and cloud-credential steps are taken from upstream documentation and adapted from what ran.</p>
+      <h3>6.2 Installing the controllers and choosing the sync path</h3>
+      <p>Install the Flux controllers first, with the bootstrap procedure for a generic Git server<a href='#ref-5'>[5]</a>. The bootstrap writes the Flux manifests into your repository, creates a source object that polls the branch, and points the controllers at one directory. The Flux Operator route used here does the same through a FluxInstance object, whose sync section creates the source and the Kustomization for one path<a href='#ref-6'>[6]</a>. Pin the distribution to a minor line, so that a controller minor bump is a reviewed change and not a side effect of a patch update. Verify that the source and the Kustomization for your path exist and report Ready. The false pass to watch for is a Ready condition on an empty path: the controllers are healthy and have nothing to apply, so the repository appears to drive the cluster when it does not. Back out by removing the sync objects and the controller namespace, which is safe only before any workload depends on Flux.</p>
+      <h3>6.3 Reconciling one service through a Kustomization</h3>
+      <p>Each service is a Kustomization that names a source, a path and timing values. The <code>interval</code> sets how often the path is re-applied, which is also how a manual change gets reverted. The <code>retryInterval</code> sets the cadence after a failed reconcile, and a short value keeps a failed rollout retrying quickly<a href='#ref-1'>[1]</a>. The <code>timeout</code> bounds build, apply and health checks together, and <code>wait</code> makes the controller health-check every object it applied, which is what gives <code>dependsOn</code> its meaning<a href='#ref-1'>[1]</a>. Keep <code>prune</code> off for this first test. The most common false pass here is the parent list: the file must be named in the parent kustomization that the sync builds, or the controller never sees it. A local build succeeds, the repository looks right, and the cluster does not change. Verify by merging a change to a test ConfigMap and watching the source revision in its status, then the Kustomization's last applied revision, follow it. If the second does not advance, check the parent list first. Back out by suspending the Kustomization, which stops reconciliation and leaves the objects in place.</p>
+      <h3>6.4 Testing deletion before turning on prune</h3>
+      <p>With <code>prune</code> enabled, an object removed from the build is deleted on the next reconcile, and a namespace owned by one Kustomization goes with it. Persistent volume claims deserve particular care here. Keep them out of a pruned Kustomization, or make sure that their volumes are retained, until you trust the setup. Test deletion on purpose in a throwaway namespace. Remove the test ConfigMap on a branch, merge, and confirm it disappears; restore it and confirm it returns. Dump the namespace's objects with kubectl before each change so there is a reference point. A deletion that appears to succeed can also mean the controller has stopped tracking an object, so confirm absence in the cluster, not in the status.</p>
+      <h3>6.5 Encrypting a Secret and decrypting it in the controller</h3>
+      <p>SOPS encrypts a file with a key, and Flux decrypts it itself just before it applies the object, without an extra controller in the cluster<a href='#ref-4'>[4]</a>. Encrypt the data values of one test Secret with an age key, keep the private key in a Secret in the Flux namespace, and name that Secret and the SOPS provider in the Kustomization's decryption section<a href='#ref-1'>[1]</a>. The encryption rule must match only the fields you mean to encrypt. Two traps came from this paper's history. A full Secret manifest carrying the encrypted-file suffix can match a whole-file rule and have its apiVersion and kind encrypted, so the build passes and the apply fails. Reserve that suffix for data files. Second, a multi-key YAML file is not a key-value file, and the form that worked here was one encrypted file per key, encrypted as binary so the value is taken raw. Verify by decoding the Secret's data and comparing it with the plaintext. The false pass is a Secret that exists with ENC strings in its data, which means decryption never ran. Back out by removing the decryption block and restoring the previous Secret from backup first, since a broken decrypt applied over a working Secret replaces it with unreadable text.</p>
+      <h3>6.6 Supplying cloud credentials without a stored key</h3>
+      <p>If the decryption key lives in a cloud KMS, this paper obtained short-lived credentials from AWS IAM Roles Anywhere, which trades a signed request made with an X.509 certificate for temporary credentials<a href='#ref-8'>[8]</a>. The credential helper's serve mode listens on loopback and answers in the shape of the instance metadata service, and the AWS SDKs find it through the metadata endpoint environment variable<a href='#ref-8'>[8]</a>. The helper ran as a sidecar of the kustomize controller, with a certificate from an internal authority. The setting that decides success is that endpoint variable. If the SDK does not see it, it falls through to its normal chain, which can find a static key and succeed without touching the helper. Remove static keys before testing, then check that the endpoint returns credentials with a future expiry. The helper documentation warns that any local process that can reach the loopback port can read the credentials, so keep the port reachable only from the sidecar. Check the helper's current release notes before pinning a version. Back out by removing the sidecar and the variable.</p>
+      <h3>6.7 Image automation and the commit it leaves</h3>
+      <p>Image automation has three parts: a repository object that scans a registry, a policy that selects a tag, and an automation that rewrites an inline marker and commits to the branch it checked out<a href='#ref-3'>[3]</a>. Two placements decide whether it works. A marker inside a block scalar, such as an embedded patch, is plain text to the setter and is never rewritten, so keep markers in ordinary fields. An automation lists policies only in its own namespace, so a policy elsewhere is ignored without an error. Verify by waiting one scan interval and reading the commit: it should exist, carry the bot's author and the expected tag, and the workload should roll. The false pass is an automation that reports healthy while no commit appears. Back out by removing the automation and pinning the tag in an ordinary reviewed change, because the bot keeps committing to main until it is removed.</p>
+      <h3>6.8 Safe stops and extensions</h3>
+      <p>Any step that enables prune, changes an encrypted Secret or moves a resource between namespaces can delete live data. Snapshot the namespace before each of those, and suspend the Kustomization first if anything unexpected is deleted. Measurements a reader could add, none of them taken here: the time from merge to applied revision over at least twenty merges, the effect of a shorter drift interval on load, how many dependents one failing Kustomization blocks as the graph grows, and whether a server-side dry run of every custom resource definition catches an API validation change before a Kubernetes upgrade.</p>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>Most of the cost of the conversion sat in decryption and naming, not in the reconcile loop. Once the controller could decrypt, the 29 Kustomizations were ordinary.</p>
+      <p>The lesson is about what Ready means. A condition records the result of the last operation, and that result can stay True after the API server starts rejecting the same objects. A merge that is accepted and reported healthy is evidence that the controller ran, not that the cluster now matches the commit. Each recorded fix added a check that reached the cluster by a route the reconcile did not use: a server-side dry run, a decoded Secret value, or a bot commit.</p>
+      <p>The merge-to-deploy rule has a boundary, and the damage clusters there. Bot commits skip review by design. Bootstrap objects are outside the loop by necessity. Controller-owned objects must not be in git at all. A team that writes "merge is deploy" in a README should list these exceptions next to it.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <ul class='points'>
+        <li>One cluster, one operator, one conversion. The timings describe this conversion and are not a benchmark.</li>
+        <li>The timings come from author timestamps. They are not reconcile latencies. Reconcile time was not measured in February, so no claim is made about how long a merge takes to land.</li>
+        <li>The counts at head were taken from grep over the overlay directory on 2026-12-27. They count files that declare the Flux API version and the decryption provider, so they can differ from a count of live objects by any object defined elsewhere.</li>
+        <li>One earlier repository document gives different counts for the same objects (78, 22 and 49 at a July snapshot). The paper uses the commit-level counts and the head counts, not those.</li>
+        <li>The replication section has not been followed end to end by a reader. Its procedures are taken from the upstream documentation and adapted from what ran here. Anything marked as not run is untested.</li>
+      </ul>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>A hand-applied home cluster was moved under Flux in 69 to 76 minutes, measured from commit timestamps, with decryption done in-cluster from short-lived credentials. The conversion held. The rule that a merge is the deploy holds for the reconciled tree and fails for the bootstrap root, bot commits to main, other repositories and changes made directly through the API. The recorded failures show that Ready is a statement about the last operation, and that verification needs a route the reconciler does not use. The replication guide gives a smaller setup to try, and its open points are named so that a reader can measure them.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Flux project, <em>Kustomization</em> (kustomize.toolkit.fluxcd.io API reference), fluxcd.io. <a href='https://fluxcd.io/flux/components/kustomize/kustomizations/'>https://fluxcd.io/flux/components/kustomize/kustomizations/</a></li>
+        <li id='ref-2'>Flux project, <em>GitRepository</em> (source.toolkit.fluxcd.io API reference), fluxcd.io. <a href='https://fluxcd.io/flux/components/source/gitrepositories/'>https://fluxcd.io/flux/components/source/gitrepositories/</a></li>
+        <li id='ref-3'>Flux project, <em>Automate image updates to Git</em>, fluxcd.io. <a href='https://fluxcd.io/flux/guides/image-update/'>https://fluxcd.io/flux/guides/image-update/</a></li>
+        <li id='ref-4'>Flux project, <em>Manage Kubernetes secrets with SOPS</em>, fluxcd.io. <a href='https://fluxcd.io/flux/security/secrets-management/'>https://fluxcd.io/flux/security/secrets-management/</a></li>
+        <li id='ref-5'>Flux project, <em>Bootstrap with a generic Git server</em>, fluxcd.io. <a href='https://fluxcd.io/flux/installation/bootstrap/generic-git-server/'>https://fluxcd.io/flux/installation/bootstrap/generic-git-server/</a></li>
+        <li id='ref-6'>Flux Operator project, <em>FluxInstance</em> CRD reference, fluxoperator.dev. <a href='https://fluxoperator.dev/docs/crd/fluxinstance/'>https://fluxoperator.dev/docs/crd/fluxinstance/</a></li>
+        <li id='ref-7'>OpenGitOps working group, <em>OpenGitOps Principles</em>, version 1.0.0. <a href='https://opengitops.dev/'>https://opengitops.dev/</a></li>
+        <li id='ref-8'>Amazon Web Services, <em>Get temporary security credentials from IAM Roles Anywhere</em> (credential helper, serve command), AWS IAM Roles Anywhere user guide. <a href='https://docs.aws.amazon.com/rolesanywhere/latest/userguide/credential-helper.html'>https://docs.aws.amazon.com/rolesanywhere/latest/userguide/credential-helper.html</a></li>
+        <li id='ref-9'>Kubernetes project, <em>Garbage Collection</em>, kubernetes.io. <a href='https://kubernetes.io/docs/concepts/architecture/garbage-collection/'>https://kubernetes.io/docs/concepts/architecture/garbage-collection/</a></li>
+        <li id='ref-10'>Kubernetes project, <em>Server-Side Apply</em>, kubernetes.io. <a href='https://kubernetes.io/docs/reference/using-api/server-side-apply/'>https://kubernetes.io/docs/reference/using-api/server-side-apply/</a></li>
+        <li id='ref-11'>SOPS project, <em>SOPS: Secrets OPerationS</em>, README, GitHub. <a href='https://github.com/getsops/sops'>https://github.com/getsops/sops</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>

@@ -34,6 +34,14 @@ docker compose up --build      # then open http://localhost:8080
 - **Social links** live in the header block at the top of `index.tmpl`, `server.tmpl`, `powerwall.tmpl`, `email.tmpl` and `gallery-liskl-networks-datacenter.tmpl`, so a change means editing all five. Only `index.tmpl` has the X icon. Profiles: `https://www.linkedin.com/in/liskl`, `https://github.com/liskl`, `https://x.com/loren_lisk`. Icons are 32x32 PNGs in `site/assets/img/` (`linkedin-logo.png`, `github-logo.png`, `x-logo.png`).
 - **References** (`#references` in `index.tmpl`) are inline HTML: one `recommend-N` modal per person, highest N first. `site/recommendations.json` holds the same recommendations as data, but no page loads it. Update both when adding one so they don't drift.
 
+## Papers (`src/papers/*.tmpl`)
+
+Whitepaper-style write-ups of finished homelab work, linked from Completed Projects. `generate_site.sh` builds every `src/papers/<slug>.tmpl` into `site/papers/<slug>.html` and takes the page `<title>` from the template's first line, `<!-- title: ... -->`. To add one, copy an existing paper and link it from `index.tmpl`.
+
+- Sections: Abstract, numbered body, Results, Limitations, Conclusion, References. Styles are the `.paper` rules in `main.css`; figures are inline SVG.
+- Every number comes from a recorded measurement with its conditions stated. Say when something was not measured. External claims cite a primary source.
+- The papers are public: no addresses, internal hostnames, account or client identifiers, bucket or policy names, private commit or PR references, or weaknesses that are still open.
+
 ## Open Source Contributions (`#open_source` in `src/index.tmpl`)
 
 Merged pull requests to repos owned by someone else, newest first, each linking the upstream repo and the PR with its merge month. Credit co-authors, and say "helped land" when the code is someone else's. Forks with no contributions of our own are not listed here or as personal projects.

@@ -73,16 +73,16 @@
           <strong><a href="/server.html">Homelab</a> Infrastructure</strong>
 
           <ul class="sub">
-            <li class="sub">Moved Kubernetes upgrades into git, with version-pinned plans that roll K3s across all three nodes - Dec 2026</li>
-            <li class="sub">Deployed kagent, a Kubernetes-native AI agent platform, with its agents sandboxed and its UI behind single sign-on - Nov 2026</li>
-            <li class="sub">Moved seven Postgres clusters to continuous archiving with point-in-time recovery, each proved with a restore drill - Aug 2026</li>
-            <li class="sub">Rewired all three nodes onto bonded 10&nbsp;Gb fiber and pulled the copper - Jul 2026</li>
-            <li class="sub">Moved MinIO and Minecraft storage off a single node's disk and onto TrueNAS over iSCSI - May 2026</li>
-            <li class="sub">Moved liskl.com off AWS and onto the cluster - May 2026</li>
-            <li class="sub">Set up Keycloak single sign-on with passkeys, starting with Grafana and OpenBao - May 2026</li>
-            <li class="sub">Built backup jobs with no stored passwords, trading short-lived SPIFFE workload identities for storage access - May 2026</li>
-            <li class="sub">Put the cluster under Flux GitOps, so a merge to git is the deploy - Feb 2026</li>
-            <li class="sub">Built the observability stack: metrics, logs, traces and continuous profiling in Grafana - Jan 2026</li>
+            <li class="sub"><a href="/papers/gitops-k3s-upgrades.html">Moved Kubernetes upgrades into git</a>, with version-pinned plans that roll K3s across all three nodes - Dec 2026</li>
+            <li class="sub"><a href="/papers/kagent-platform.html">Deployed kagent</a>, a Kubernetes-native AI agent platform, with its agents sandboxed and its UI behind single sign-on - Nov 2026</li>
+            <li class="sub"><a href="/papers/postgres-pitr.html">Moved seven Postgres clusters to continuous archiving</a> with point-in-time recovery, each proved with a restore drill - Aug 2026</li>
+            <li class="sub"><a href="/papers/bonded-10g-fiber.html">Rewired all three nodes onto bonded 10&nbsp;Gb fiber</a> and pulled the copper - Jul 2026</li>
+            <li class="sub"><a href="/papers/truenas-iscsi-storage.html">Moved MinIO and Minecraft storage</a> off a single node's disk and onto TrueNAS over iSCSI - May 2026</li>
+            <li class="sub"><a href="/papers/liskl-com-migration.html">Moved liskl.com off AWS</a> and onto the cluster - May 2026</li>
+            <li class="sub"><a href="/papers/keycloak-sso.html">Set up Keycloak single sign-on</a> for Grafana and OpenBao, with passkey enrollment - May 2026</li>
+            <li class="sub"><a href="/papers/passwordless-backups.html">Built backup jobs with no stored storage keys</a>, trading short-lived SPIFFE workload identities for access - May 2026</li>
+            <li class="sub"><a href="/papers/flux-gitops.html">Put the cluster under Flux GitOps</a>, so a merge to git is the deploy - Feb 2026</li>
+            <li class="sub"><a href="/papers/observability-stack.html">Built the observability stack</a>: metrics, logs, traces and continuous profiling in Grafana - Jan 2026</li>
           </ul>
         </li>
         <li>

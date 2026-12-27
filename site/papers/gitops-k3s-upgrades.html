@@ -1,0 +1,190 @@
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" /><!-- Bootstrap CSS -->
+  <!-- <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" /> -->
+  <link rel="stylesheet" href="/assets/css/bootstrap.min.css" integrity="sha384-TX8t27EcRE3e/ihU7zmQxVncDAy5uIKz4rEkgIXeMed4M0jlfIDPvg6uqKI2xXr2" crossorigin="anonymous" type="text/css" />
+  <title>Moving K3s Upgrades into Git: Version-Pinned Plans Across Three Nodes | Loren Lisk</title>
+  <link rel='openid2.provider' href='https://www.google.com/accounts/o8/ud?source=profiles' />
+  <link rel='openid2.local_id' href='http://www.google.com/profiles/loren.lisk09' />
+  <link rel='shortcut icon' href='/favicon.ico' />
+  <link rel='stylesheet' href='/assets/css/main.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/recommend.css' media='screen' type="text/css" />
+  <link rel='stylesheet' href='/assets/css/print.css' media='print' type="text/css" />
+  <script data-ad-client="ca-pub-3132001591962373" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+</head>
+
+<body>
+<!-- title: Moving K3s Upgrades into Git: Version-Pinned Plans Across Three Nodes -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 10 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Moving K3s Upgrades into Git: Version-Pinned Plans Across Three Nodes</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed December 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>A K3s upgrade on a small cluster is usually a hand-run binary swap, and the procedure drifts toward the one nobody remembers. This paper describes how the homelab moved its K3s upgrades into git. A pinned version lives in a Plan resource that the upstream system-upgrade-controller reads, and Flux applies it. The server node gets a Plan that takes a consistent SQLite backup before the binary swap, and the two agents get a second Plan in a separate change. The design drops the cordon-and-drain step that an earlier manual runbook used. On the one run where that comparison was made, cordoning all three nodes caused 12 Postgres instance restarts across 8 clusters, and the run without cordoning caused none. The December 2026 move from v1.37.0 to v1.37.3 completed in about twelve minutes of merge time, with all gates passing. The main lesson is that a Ready status proves little after a minor-version hop: a CRD that the new API server rejects stays silent until the next apply. The evidence comes from one three-node homelab, and most numbers are single runs.</p>
+        <p class='keywords'><strong>Keywords:</strong> K3s, system-upgrade-controller, GitOps, Flux, SQLite backup, CloudNativePG, Kubernetes upgrades</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>Upgrading Kubernetes at home is a small problem with a long tail. The cluster has one control-plane node, two agents, and a stack of operators whose CRDs must keep validating after every API server change. Each upgrade touches the datastore, the node binary and the addons, and the person doing it is usually the only one who knows the order. Doing it by hand over SSH works once. It does not produce a record that the next person can check against.</p>
+      <p>The hypothesis here is narrow. If the target version is a value in a reviewed git change, and an in-cluster controller performs the node-side swap under a fixed prepare step, then the upgrade becomes reproducible, reviewable, and safe to repeat, provided the procedure also drops steps that do harm on this cluster and adds a gate that exercises the new API server before anything depends on it.</p>
+      <p>A reader who finishes this paper should have the design in enough detail to build the same thing: a Plan for the server, a Plan for the agents, a backup step that can be checked, the ordering rules, and the verification gates that caught real failures. Section 6 gives the steps and the checks that prove each one worked.</p>
+
+      <h2 id='background'>2. Background</h2>
+      <p>K3s is a single-binary Kubernetes distribution. A server node runs the API server, controller manager, scheduler and datastore. An agent runs the kubelet and container runtime and joins the server over a token. The default datastore for a single server is SQLite, and the K3s datastore documentation states that SQLite cannot be used on clusters with multiple servers <a href='#ref-4'>[4]</a>. That single fact shapes the upgrade: there is no etcd snapshot path for this cluster, and the datastore file is the only copy of cluster state that a rollback can restore.</p>
+      <p>K3s upgrades are a binary replacement plus a service restart. The upstream manual procedure says to upgrade servers first, one at a time, and then agents <a href='#ref-3'>[3]</a>. It also says that the install script does not drain or cordon the node before restarting K3s, that containers keep running while K3s is stopped, and that "It is generally safe to restart K3s without draining pods and cordoning the node" <a href='#ref-3'>[3]</a>. The same page recommends a manual drain and cordon only for workloads that cannot tolerate a brief API outage. Those two statements are the basis of the design choice in section 3.</p>
+      <p>Rancher's system-upgrade-controller (SUC) automates the node side. It watches a Plan custom resource and, for each node the Plan selects, runs a Job with a prepare container, an optional cordon or drain, and an upgrade container, in that order <a href='#ref-1'>[1]</a> <a href='#ref-11'>[11]</a>. The Plan's <code>version</code> field, when set, prevents the controller from resolving a release channel <a href='#ref-1'>[1]</a>. Changing that string is therefore the upgrade. The upgrade starts as soon as the controller sees the new target, and editing a Plan causes it to re-evaluate <a href='#ref-2'>[2]</a>.</p>
+      <p>Two more pieces matter. Kubernetes validates custom resources when they are created or updated, and a CRD whose validation rules are estimated to cost too much is rejected at that point <a href='#ref-8'>[8]</a>. Flux applies a Kustomization when the Git revision changes, and the Kustomization's Ready condition reflects the outcome of that apply <a href='#ref-9'>[9]</a>. Nothing in that chain is triggered by a change to the Kubernetes version itself, which becomes important in section 5.</p>
+      <p>The cluster in this paper has three nodes: one K3s server (worker-02) running with SQLite, and two agents (worker-03 and vulcan). Workloads include CloudNativePG Postgres clusters, a Gateway API implementation, and several leader-elected operators. Before the GitOps design, each upgrade was a manual swap. The first runbook version included a cordon step, and that step had measurable cost, described next.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>The design has three decisions. The first is that the version lives in git. Two Plan objects in a directory of the cluster repository carry the version, and Flux applies them. The second is that the server and the agents are separate changes. The third is that nothing is cordoned or drained. Figure 1 shows the path a version change takes through the controller.</p>
+      <figure>
+        <svg viewBox='0 0 760 250' role='img' aria-label='Flow of a version change from a git commit through Flux and the upgrade controller to node gates'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='10' y='30' width='170' height='70' rx='4'/>
+          <text x='95' y='60' text-anchor='middle'>Git commit</text>
+          <text x='95' y='80' text-anchor='middle'>changes version field</text>
+          <rect class='box' x='200' y='30' width='170' height='70' rx='4'/>
+          <text x='285' y='60' text-anchor='middle'>Flux applies</text>
+          <text x='285' y='80' text-anchor='middle'>the Plan object</text>
+          <rect class='box' x='390' y='30' width='170' height='70' rx='4'/>
+          <text x='475' y='60' text-anchor='middle'>Prepare container</text>
+          <text x='475' y='80' text-anchor='middle'>backs up datastore</text>
+          <rect class='box accent' x='580' y='30' width='170' height='70' rx='4'/>
+          <text x='665' y='60' text-anchor='middle'>Upgrade container</text>
+          <text x='665' y='80' text-anchor='middle'>swaps binary, restarts</text>
+          <path class='line' d='M180 65H200' marker-end='url(#arrow)'/>
+          <path class='line' d='M370 65H390' marker-end='url(#arrow)'/>
+          <path class='line' d='M560 65H580' marker-end='url(#arrow)'/>
+          <rect class='box' x='390' y='150' width='170' height='70' rx='4'/>
+          <text x='475' y='180' text-anchor='middle'>Next Plan change</text>
+          <text x='475' y='200' text-anchor='middle'>only after gates</text>
+          <rect class='box' x='580' y='150' width='170' height='70' rx='4'/>
+          <text x='665' y='180' text-anchor='middle'>Node gates</text>
+          <text x='665' y='200' text-anchor='middle'>run by hand</text>
+          <path class='line' d='M665 100V150' marker-end='url(#arrow)'/>
+          <path class='line' d='M580 185H560' marker-end='url(#arrow)'/>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> A version change reaches the nodes only through the controller. The gates are a human step, and the agent Plan is a second change that waits for them.</figcaption>
+      </figure>
+      <p>The Plan spec fields that matter here are documented upstream <a href='#ref-11'>[11]</a>. <code>concurrency</code> caps the number of nodes updated at once. <code>cordon</code> marks a node unschedulable during the upgrade, and the upstream text says the field is ignored when <code>drain</code> is set <a href='#ref-1'>[1]</a>. <code>nodeSelector</code> decides which nodes a Plan can touch, and the server and agent Plans use disjoint selectors so that one Plan cannot run on the other's nodes. <code>prepare</code> runs before the cordon or drain and the upgrade, which is what makes it the place for a backup <a href='#ref-11'>[11]</a>.</p>
+      <p>The server Plan is the riskiest change, so it has the strictest prepare step. It takes an online SQLite backup of the datastore, verifies the copy with an integrity check, and copies the token, the K3s config and the old binary next to it. Online backup is the correct tool because the SQLite backup API produces a consistent snapshot even when the source is written during the copy <a href='#ref-5'>[5]</a>. The earlier manual procedure stopped K3s before copying the files. Both approaches yield a consistent file, but the online one does not need a stop and can fail loudly. If the integrity check fails, the Job fails, and the upgrade container never runs.</p>
+      <p>The rule that the agents may lag the server but never lead it comes from the upstream manual procedure <a href='#ref-3'>[3]</a> and matches the Kubernetes version skew policy, which allows a kubelet up to three minor versions behind the API server, but never ahead of it <a href='#ref-7'>[7]</a>. The design also keeps the two Plans in separate changes, so that the agent Plan can be read only after the server gates have run.</p>
+      <p>The cordon decision is the one that departs most from the earlier runbook. Kubernetes describes cordoning as marking a node unschedulable, and drain as eviction of pods that respects disruption budgets <a href='#ref-6'>[6]</a>. For a stateful database operator, the consequence of cordoning is not a pod move but a role change. The CloudNativePG controller watches cordoned and draining nodes and enqueues a reconcile for any cluster whose primary runs on one <a href='#ref-10'>[10]</a>. The homelab logged the resulting decision directly: "Current primary is running on unschedulable node, triggering a switchover." Section 5 measures what that cost.</p>
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <p>The controller is installed from the upstream v0.21.1 release as a base resource, with a recommendation-only vertical pod autoscaler layered on top. That change installed the controller and the Plan CRD and no Plan, so it touched no node. The controller runs on the server node because the upstream affinity places it on a control-plane node. That is fine for the design, because a K3s restart leaves containers running, so the controller keeps going after the API server returns.</p>
+      <p>The server Plan selects only the control-plane node, sets <code>cordon: false</code>, omits <code>drain</code>, and sets <code>concurrency: 1</code>. Its upgrade image is the K3s upgrade image with no tag, so the tag comes from the resolved version <a href='#ref-1'>[1]</a>. The agent Plan selects every node that does not carry the control-plane label, uses the same settings, and keeps a copy of the old binary as a rollback point. Both Plans carry a single version string, and a comment in the Plan kustomization says the server and agent versions must never change in the same change.</p>
+      <p>The version is chosen from the stable K3s channel, and every release between the running version and the target is read, because warnings are per release. The bundled addons also move with K3s. CoreDNS, metrics-server and the local-path provisioner each get a mirror tree in the repository, and a change after the upgrade brings those mirrors in line with the versions K3s now runs. That change has no cluster effect.</p>
+      <p>Before the server Plan merged, a baseline was recorded: pod restart counts, the Kustomization list, the Helm chart list, the server host key, and per node the iSCSI session count and the number of network policy chains. Its recorded timestamp does not line up with the merge time, so this paper reports the counts and not a timed pre-upgrade state.</p>
+      <p>The gates are written down as a checklist, and each one is a command or an observation with an expected result. After the server comes up, the Gateway API CRDs must still belong to their Flux Kustomization, no service-load-balancer DaemonSets may exist, the bundled addons must be Ready at the release-notes versions, and DNS from a throwaway pod must resolve an in-cluster name, an external name and an internal wildcard name. The CRD gate is the one that caught a real failure in an earlier minor hop, and section 5 explains why it is the gate that matters.</p>
+
+      <h2 id='results'>5. Results</h2>
+      <p>The December 2026 upgrade moved the server and both agents from v1.37.0 to v1.37.3. Four changes merged in about twelve minutes of merge time: the controller, the server Plan, the agent Plan, and the sync of the addon mirrors. Each Job took 33 to 50 seconds on a node. The agent Jobs ran twice, because the agent's own restart killed the first upgrade pod; the second run found the new binary already present, and the rollback copy from the first run survived. All gates in the checklist passed: every CRD in the repository dry-ran clean, 8 of 8 CloudNativePG clusters were healthy, all 38 persistent volumes were attached, iSCSI sessions were back, and the host key and node-configuration drift check matched 28 of 28 items. Only leader-elected controllers and API-watching components restarted once.</p>
+      <p>The comparison that justifies the design is between two runs in the same week. Both were recorded on eight CloudNativePG clusters. Table 1 summarises them.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Two upgrade runs on the same eight database clusters, 2026-09-18. One run per row, one homelab.</caption>
+          <thead><tr><th>Measure</th><th class='num'>Cordon all nodes (patch)</th><th class='num'>No cordon (minor)</th></tr></thead>
+          <tbody>
+            <tr><td>K3s change</td><td class='num'>v1.36.0 to v1.36.4</td><td class='num'>v1.36.4 to v1.37.0</td></tr>
+            <tr><td>Postgres instance restarts</td><td class='num'>12</td><td class='num'>0</td></tr>
+            <tr><td>Clusters whose primary moved</td><td class='num'>5 of 8</td><td class='num'>0 of 8</td></tr>
+            <tr><td>Controllers that restarted</td><td class='num'>not recorded</td><td class='num'>leader-elected controllers only</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The cordon run is the one that prompted the design change. The first batch of instance restarts fired about twenty seconds before the server's API went down, and each primary restart followed the controller's switchover path. Everything recovered: all eight clusters returned to healthy and WAL archiving resumed. The restarts were self-inflicted, because an in-place K3s restart leaves the pods running, so the cordon protected nothing.</p>
+      <p>The second lesson is about readiness. After the v1.36.4 to v1.37.0 minor hop, every Kustomization reported Ready. Minutes later, an unrelated one-line change failed server-side dry-run. Kubernetes 1.37 estimates the cost of CEL validation rules differently, and three Gateway CRDs from one operator release exceeded the per-schema budget by a factor of 1.33 <a href='#ref-8'>[8]</a>. The API server rejects a CRD whose estimated cost is too high at create or update time <a href='#ref-8'>[8]</a>, and in this cluster the rejection surfaced only when Flux next applied the changed CRD, so the Kustomization status from before the upgrade said nothing about the new server <a href='#ref-9'>[9]</a>. The running controllers kept serving. The failed dry-run blocked twelve dependent Kustomizations until the operator was upgraded to a release that added length bounds to the affected fields.</p>
+      <p>The December 2026 patch hop ran the CRD gate anyway, and it came back clean. The second follow-on break from the minor hop, a Web UI role that did not list a newly served API group, is also now a gate, because a new minor adds served groups.</p>
+
+      <h2 id='replicate'>6. Replicating This</h2>
+      <p>The homelab repository is private, so this section explains the work in enough detail to rebuild it from the upstream documentation. It follows the order in which things have to happen, because most of the value is in that order. It is distilled from one cluster and has not been rehearsed as a standalone procedure. The server step can cost you the datastore, and with it the whole cluster, so practise on machines you can rebuild, and keep a backup that is not stored on the server.</p>
+      <h3>6.1 What you need</h3>
+      <p>The setup measured here was three x86-64 machines, one K3s server and two agents, with two running Debian 13 and one running Ubuntu 25.04. It used K3s v1.37, system-upgrade-controller v0.21.1, Flux as the GitOps controller, and CloudNativePG for the databases. Nothing in the design depends on the distribution, and another GitOps controller should do as well as Flux. The smallest version that still teaches the lesson is one server on SQLite and one agent, although I have not tested that size. You should be comfortable restoring a K3s server by hand before automating its upgrade, because that is the skill you will need if the automation goes wrong.</p>
+      <h3>6.2 Install the controller with nothing to do</h3>
+      <p>Start by deploying the controller and its Plan custom resource definition with no Plan objects at all. The controller only acts on Plans, so this change cannot touch a node, and it lets you settle the unglamorous questions separately: whether the controller can schedule onto the server node, whether its service account exists, and whether your GitOps tool reports it healthy. A Plan names the service account its Jobs run under in <code>serviceAccountName</code>. If you leave that out, the Jobs fall back to the namespace's default account, which will not normally have the rights the upgrade needs.</p>
+      <p>Understand what you are granting here. The Jobs mount the node's root filesystem and replace a binary that runs as root. Anyone who can change a Plan, in the cluster or in the repository that feeds it, effectively has root on every node the Plan selects. Protect the branch those files live on accordingly.</p>
+      <h3>6.3 Write the server Plan around its backup</h3>
+      <p>The server Plan needs a pinned <code>version</code>, a selector that matches only the control-plane node, tolerations for any taints that node carries, a concurrency of one, and cordoning switched off. Pinning matters more than it looks. A Plan can instead follow a release channel, but then an upstream release, rather than your merge, decides when your control plane restarts.</p>
+      <p>Most of the thought belongs in the <code>prepare</code> step, which runs to completion before the upgrade container starts. The controller mounts the node's root filesystem at <code>/host</code> and passes the target version in the environment, so the prepare container can reach the live datastore and name the backup after the version it precedes. Use SQLite's online backup rather than a file copy. K3s is still writing, and a plain copy of a database in use can capture a half-finished transaction, whereas the backup interface yields a consistent snapshot. Then run SQLite's integrity check against the copy, not the original, and make any result other than a clean pass end the step with an error. A failed prepare step means the upgrade never starts, which turns the backup from a good intention into a precondition.</p>
+      <p>Save three more things beside the database: the server token, the K3s configuration file and the old binary. The K3s documentation asks for the token to be backed up along with the datastore, because a restore has to use the same one. Treat the backup directory as a secret, since it contains the cluster's state and the credential that joins nodes to it, and copy it off the node if you want it to survive the loss of that disk.</p>
+      <h3>6.4 Decide about cordoning by looking at your workloads</h3>
+      <p>Do not copy the no-cordon setting without checking that it fits. It works here because restarting K3s leaves containers running, so there is nothing to move out of the way, and because the database operator treats an unschedulable node as a reason to move its primaries. If your upgrade also reboots the node, for a kernel update for example, the containers really will stop, and draining is the right tool. To find out which case you are in, list the operators you run and look up what each one does when a node becomes unschedulable. If the answer is a failover, a cordon has a price even when no pod is evicted.</p>
+      <h3>6.5 Upgrade the server and stop</h3>
+      <p>Read the release notes for every version between the one you run and the one you want, since the warnings are attached to individual releases. Record a baseline just before merging: pod restart counts, database health, attached volumes and the state of every GitOps reconciliation. Without that, you cannot tell damage from background noise afterwards. Check too that any bundled K3s component you replaced with your own is still disabled in the server configuration <a href='#ref-12'>[12]</a>, because a new K3s release can begin shipping a component that you already manage. Only disable what you have actually replaced; switching off the bundled ingress controller on a cluster that uses it is an outage.</p>
+      <p>Merging the version change is the upgrade. On a single server the API disappears for a short time as K3s restarts, and tools that talk to it will complain. Workloads should keep serving. When the API returns, check the version the node reports as well as the Plan's status, since a completed Plan tells you a Job finished and the node tells you what is running.</p>
+      <h3>6.6 Test the new API server, not the old answer</h3>
+      <p>This is the step I would most like others to copy. Once the server is on the new version, and before the agents move, submit every custom resource definition in your repository to the API server as a server-side dry run. A dry run passes through the full validation path and changes nothing. It asks the question that a Ready status does not: would this server accept these definitions today? Running it before the server upgrade tests the old version and proves nothing about the new one.</p>
+      <p>The false pass to watch for is an empty run. If the search for definitions matches no files, the check prints no errors and looks perfect, so count the definitions first and expect a plausible number. Then force your GitOps tool to apply everything once more, so that its status describes the new server. If a definition is rejected, the running controllers will usually carry on, which gives you time to upgrade the operator that owns it. Finish with one test that crosses the whole system, such as querying each database and resolving both an internal and an external name from a temporary pod.</p>
+      <h3>6.7 Then the agents, as a separate decision</h3>
+      <p>The agent Plan is the same idea with an inverted selector, matching nodes that do not carry the control-plane label, and a prepare step that only needs to keep the old binary. Commit it as its own change, after the server's checks pass. Keeping the two apart is what enforces the version skew rule that a kubelet may trail the API server but not lead it, and it gives you a natural place to stop. Expect a Job on an agent to be interrupted and run again, because restarting the agent can kill the pod that asked for the restart. That is harmless as long as the prepare step is safe to repeat. Name the saved binary after the version it reports, so that a second run cannot overwrite your saved copy of the old binary with the new one.</p>
+      <h3>6.8 Know how you would go back</h3>
+      <p>Within a patch series, going back means putting the old binary in place and restarting. Across a minor version it can also mean restoring the datastore, which discards everything written since the backup, so decide in advance how long after an upgrade you would still accept that loss. Reverting the commit is not a rollback. It asks the controller for a downgrade, with none of the datastore handling a real one needs. Pause the Plans first, then recover the server by hand. A datastore backup is only usable with the server token that was in force when it was taken, so store the token with the backup, somewhere safe and away from the server.</p>
+      <h3>6.9 Questions worth measuring</h3>
+      <ul class='points'>
+        <li>Repeat the cordon comparison with the same version hop in both conditions, several times each. That would remove the main confound in Table 1.</li>
+        <li>Time the online backup against datastores of increasing size, to find where the prepare step starts to dominate the upgrade.</li>
+        <li>Seed a deliberately over-budget validation rule on a scratch cluster, and see which of your checks notices it first.</li>
+      </ul>
+
+      <h2 id='discussion'>7. Discussion</h2>
+      <p>The design answers the question of who runs the upgrade, what the rules are, and what proves it worked. A person still merges the change that starts a node restart, and the controller does the work. Git now records the version, the order of changes, and the gate outcomes. The earlier manual runbook recorded the same facts in prose, and the prose was what drifted.</p>
+      <p>The cordon finding generalises beyond this cluster only in its mechanism. Any cluster running a database operator that reacts to node schedulability should ask what a cordon does to a primary before the upgrade is planned. The no-cordon design is correct here because K3s restarts leave containers running, not because cordoning is always wrong.</p>
+      <h3>7.1 Limitations and threats to validity</h3>
+      <p>The evidence comes from one three-node homelab. The cordon comparison is one run per condition, and the two runs differ in change size: the cordon run was a patch hop and the no-cordon run was a minor hop. Their difference therefore mixes the procedure with the size of the change, and the paper does not claim that cordoning alone caused every restart. The restart count for the controllers in the cordon run was not recorded. The node mapping of the baseline counts was not recorded, so they cannot be attributed to specific nodes. The Job durations are from one patch upgrade. The CRD failure is the blocker the dry-run and logs showed at the time; no exhaustive audit of the minor hop was done. The paper gives no rate or probability for any failure.</p>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>Moving K3s upgrades into git turned a manual procedure into a version string, two Plans, a verified backup, and a set of gates that can be repeated. The cordon-free design removed a measured source of database churn, and the CRD gate closed a gap that Ready status hid. The December 2026 hop from v1.37.0 to v1.37.3 completed in about twelve minutes of merge time, with every gate passing. The next hop will test whether the design holds for a minor release, where the datastore restore is the only rollback.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>Rancher Labs, <em>system-upgrade-controller</em>, project README (Plan fields, prepare, cordon and drain). <a href='https://github.com/rancher/system-upgrade-controller'>https://github.com/rancher/system-upgrade-controller</a></li>
+        <li id='ref-2'>K3s project, <em>Automated Upgrades</em>, documentation. <a href='https://docs.k3s.io/upgrades/automated'>https://docs.k3s.io/upgrades/automated</a></li>
+        <li id='ref-3'>K3s project, <em>Manual Upgrade</em>, documentation. <a href='https://docs.k3s.io/upgrades/manual'>https://docs.k3s.io/upgrades/manual</a></li>
+        <li id='ref-4'>K3s project, <em>Datastore</em>, documentation. <a href='https://docs.k3s.io/datastore'>https://docs.k3s.io/datastore</a></li>
+        <li id='ref-5'>SQLite project, <em>The Online Backup API</em>, documentation. <a href='https://www.sqlite.org/backup.html'>https://www.sqlite.org/backup.html</a></li>
+        <li id='ref-6'>Kubernetes project, <em>Safely Drain a Node</em>, documentation. <a href='https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/'>https://kubernetes.io/docs/tasks/administer-cluster/safely-drain-node/</a></li>
+        <li id='ref-7'>Kubernetes project, <em>Version Skew Policy</em>, documentation. <a href='https://kubernetes.io/releases/version-skew-policy/'>https://kubernetes.io/releases/version-skew-policy/</a></li>
+        <li id='ref-8'>Kubernetes project, <em>Custom Resource Definitions: Validation rules</em>, documentation. <a href='https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/'>https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/</a></li>
+        <li id='ref-9'>Flux project, <em>Kustomization</em>, component documentation. <a href='https://fluxcd.io/flux/components/kustomize/kustomizations/'>https://fluxcd.io/flux/components/kustomize/kustomizations/</a></li>
+        <li id='ref-10'>CloudNativePG project, <em>cluster_controller.go</em>, source file on the main branch. <a href='https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/main/internal/controller/cluster_controller.go'>https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/main/internal/controller/cluster_controller.go</a></li>
+        <li id='ref-11'>Rancher Labs, <em>Plan API reference</em> (upgrade.cattle.io/v1), <code>doc/plan.md</code> in system-upgrade-controller. <a href='https://github.com/rancher/system-upgrade-controller/blob/master/doc/plan.md'>https://github.com/rancher/system-upgrade-controller/blob/master/doc/plan.md</a></li>
+        <li id='ref-12'>K3s project, <em>Configuration File</em>, documentation. <a href='https://docs.k3s.io/installation/configuration'>https://docs.k3s.io/installation/configuration</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>
+
+  <br />
+
+  <div id="fade" class="black_overlay"></div><!-- Optional JavaScript -->
+  <!-- jQuery first, then Popper.js, then Bootstrap JS -->
+  <script src="https://code.jquery.com/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous" type="text/javascript"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/popper.js/1.14.7/umd/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous" type="text/javascript"></script>
+  <!-- <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.5.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script> -->
+  <!--
+      <script src="/assets/js/jquery-3.3.1.slim.min.js" integrity="sha384-q8i/X+965DzO0rT7abK41JStQIAqVgRVzpbzo5smXKp4YfRvH+8abtTE1Pi6jizo" crossorigin="anonymous"></script>
+      <script src="/assets/js/popper.min.js" integrity="sha384-UO2eT0CpHqdSJQ6hJty5KVphtPhzWj9WO1clHTMGa3JDZwrnQq4sF86dIHNDz0W1" crossorigin="anonymous"></script>
+    -->
+  <script src="/assets/js/bootstrap.bundle.min.js" integrity="sha384-ho+j7jyWK8fNQe+A12Hb8AhRq26LrZ/JpcUGGOn+Y7RsweNrtN/tE3MoK7ZeZDyx" crossorigin="anonymous" type="text/javascript"></script>
+</body>
+
+</html>

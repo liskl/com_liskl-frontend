@@ -27,3 +27,11 @@ cat header.tmpl shard.tmpl footer.tmpl > ../site/shard.html
 cat header.tmpl ai-consensus.tmpl footer.tmpl > ../site/ai-consensus.html
 
 cat header.tmpl mousemind.tmpl footer.tmpl > ../site/mousemind.html
+
+# Papers: the "<!-- title: ... -->" first line of each template becomes the page <title>.
+mkdir -p ../site/papers
+for paper in papers/*.tmpl; do
+  title="$(sed -n '1s/^<!-- title: \(.*\) -->$/\1/p' "$paper")"
+  [ -n "$title" ] || { echo "$paper: first line must be <!-- title: ... -->" >&2; exit 1; }
+  cat header.tmpl "$paper" footer.tmpl | awk -v title="$title" '/<title>/ { print "  <title>" title " | Loren Lisk</title>"; next } { print }' > "../site/papers/$(basename "$paper" .tmpl).html"
+done

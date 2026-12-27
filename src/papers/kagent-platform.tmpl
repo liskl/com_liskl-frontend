@@ -1,0 +1,183 @@
+<!-- title: Running kagent on Agent Substrate: sandboxed agents behind single sign-on -->
+  <center>
+    <div class='card paper'>
+      <div class='header'>
+        <h1><a href='/' style='text-decoration:none;border:0'>Loren Lisk</a><a href='https://www.linkedin.com/in/liskl'><img src='/assets/img/linkedin-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://github.com/liskl'><img src='/assets/img/github-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a><a href='https://x.com/loren_lisk'><img src='/assets/img/x-logo.png'
+              style='float:right;text-decoration:none;border:0;margin-left:5px;' /></a></h1>
+        <p>Homelab Technical Papers, No. 9 of 10</p>
+      </div>
+
+      <h2 style='border:0;color:black;font-size:190%;'>Running kagent on Agent Substrate: sandboxed agents behind single sign-on</h2>
+      <p class='byline'>Loren Lisk &middot; Work completed November 2026 &middot; Written December 2026</p>
+
+      <div class='abstract'>
+        <h2>Abstract</h2>
+        <p>kagent is a Kubernetes-native platform for AI agents. From version 1.0 its agents run as actors on Agent Substrate, which executes each actor inside a gVisor sandbox and suspends it between turns. We ran kagent 1.0.1 on a three-node K3s cluster at home. The paper describes the mechanism that makes an agent turn suspendable, the order in which the platform has to come up, and the two places where a default is unsafe: a controller whose trusted-proxy mode reads identity from unverified tokens, and an OIDC proxy whose session outlives its access token. We put a verifying Envoy sidecar in front of the controller and an oauth2-proxy in front of the UI, then checked the boundary from outside the agents with deny-tests. Every forged or missing token was refused. Suspension raced the reply path: with telemetry unreachable 0 of 53 calls were cut, and with telemetry working 8 of 11 were, and the test chats still returned completed tasks. These are single-cluster, small-sample results. The paper ends with a replication guide written as prose, with the version each step was checked against.</p>
+        <p class='keywords'><strong>Keywords:</strong> kagent, Agent Substrate, gVisor, sandboxing, OIDC, Envoy, K3s, agent runtime</p>
+      </div>
+
+      <h2 id='premise'>1. Premise</h2>
+      <p>An AI agent is a loop that asks a model what to do next and then does it. Once the model can call tools, the agent can run commands, read and write files and call HTTP services, and it does so on the model's word. Running one on a home cluster raises two questions that a web chat does not. The first is where its actions land: in which process, with which network reach, and with which identity. The second is who may talk to it: a browser user, a scheduled job, or another agent.</p>
+      <p>Home scale makes both questions harder to answer and easier to get wrong. There is one cluster and usually one operator, so a shared platform has no separate team to hold the boundary. The components are the same as in a larger deployment, though, and the defaults are written for convenience. A reader who installs the upstream chart with its defaults gets a working UI and a controller whose default mode trusts whatever user identity a caller supplies.</p>
+      <p>The central idea of this work is that the platform, not the agent, can make an agent turn suspendable and sandboxed, and that the identity of every caller can be checked before the controller sees the request. Stated as a hypothesis: <em>a home cluster can run a Kubernetes-native agent platform in which each agent actor runs in a gVisor sandbox, is suspended between turns, and sits behind a proxy chain that verifies every token, and the boundaries can be tested from outside the agents.</em></p>
+
+      <h2 id='background'>2. Background</h2>
+      <p>kagent provides a controller, a web UI, a built-in tool server and custom resources for agents, models and tools. Its agents speak A2A, an agent-to-agent JSON-RPC protocol, and the controller also serves a Model Context Protocol endpoint. Version 1.0 moved the agent runtime onto Agent Substrate. kagent 1.0 does not start without it, and Substrate is the part of this stack the paper is mostly about.</p>
+      <p>Agent Substrate is a runtime for sandboxed agents. Its README states that "Every actor runs inside a dedicated gVisor (runsc) or Cloud Hypervisor microVM sandbox" and that "Plain Linux containers are not supported" <a href='#ref-1'>[1]</a>. An actor is a unit of work that Substrate can checkpoint and restore. The README also says that "Substrate snapshots idle actors out of memory and restores them when a request arrives" <a href='#ref-1'>[1]</a>. kagent uses that property: its documentation says that "kagent suspends an Actor at every turn boundary and frees the Actor's share of the Worker", and that "a suspended Actor does not occupy a Worker" <a href='#ref-3'>[3]</a>.</p>
+      <p>gVisor is an application kernel. Its documentation describes it as "a strong layer of isolation between running applications and the host operating system" <a href='#ref-7'>[7]</a>. Its Sentry "does not pass system calls through to the host kernel", and the Gofer "mediates all access to these resources" <a href='#ref-7'>[7]</a>.</p>
+
+      <h2 id='design'>3. System Design</h2>
+      <p>The platform has four layers. Figure 1 shows the request path for a user prompt and the place where the sandbox sits.</p>
+      <figure>
+        <svg viewBox='0 0 760 330' role='img' aria-label='Request path from browser through gateway, oauth2-proxy and an Envoy verifier to the controller and Substrate API, with the agent actor inside a gVisor sandbox'>
+          <defs><marker id='arrow' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'><path d='M0 0L10 5L0 10z' fill='#555'/></marker></defs>
+          <rect class='box' x='20' y='30' width='120' height='50' rx='4'/>
+          <text x='80' y='60' text-anchor='middle'>Browser</text>
+          <rect class='box' x='180' y='30' width='120' height='50' rx='4'/>
+          <text x='240' y='60' text-anchor='middle'>Gateway</text>
+          <rect class='box' x='340' y='30' width='120' height='50' rx='4'/>
+          <text x='400' y='60' text-anchor='middle'>oauth2-proxy</text>
+          <rect class='box accent' x='500' y='30' width='240' height='50' rx='4'/>
+          <text x='620' y='60' text-anchor='middle'>Envoy: verify token</text>
+          <path class='line' d='M140 55H178' marker-end='url(#arrow)'/>
+          <path class='line' d='M300 55H338' marker-end='url(#arrow)'/>
+          <path class='line' d='M460 55H498' marker-end='url(#arrow)'/>
+          <rect class='box' x='500' y='130' width='240' height='50' rx='4'/>
+          <text x='620' y='160' text-anchor='middle'>Controller (loopback)</text>
+          <path class='line' d='M620 80V128' marker-end='url(#arrow)'/>
+          <rect class='box' x='500' y='230' width='240' height='50' rx='4'/>
+          <text x='620' y='260' text-anchor='middle'>Substrate API</text>
+          <path class='line' d='M620 180V228' marker-end='url(#arrow)'/>
+          <rect class='box muted' x='20' y='130' width='300' height='170' rx='6'/>
+          <text x='36' y='154' class='muted'>Worker pod, gVisor sandbox</text>
+          <rect class='box accent' x='40' y='200' width='180' height='50' rx='4'/>
+          <text x='130' y='230' text-anchor='middle'>Agent actor</text>
+          <path class='line' d='M498 240H222' marker-end='url(#arrow)'/>
+          <text x='330' y='232' class='muted'>suspend and resume</text>
+        </svg>
+        <figcaption><strong>Figure 1.</strong> Request path. Only the agent actor runs inside the sandbox. The gateway, proxy, verifier, controller and Substrate API run as ordinary pods.</figcaption>
+      </figure>
+      <p>The first layer is the control plane for agents: the kagent controller, which holds agent definitions, sessions and the A2A endpoint. The second is Agent Substrate, whose API server, identity provider and controller manage actors and worker pools. The third is the worker layer: a WorkerPool custom resource asks for workers, and each worker is a pod that hosts sandboxes. The fourth is the edge: the UI, the sign-in proxy and the verifier.</p>
+      <p>Figure 1 is the homelab deployment. Actors are the only component inside the sandbox. The controller, UI, tool server, the proxies and the database all run outside it. Egress from an actor leaves the sandbox through a Substrate gateway, which the upstream architecture describes as enforcing "destination policy" and performing credential substitution "without placing ambient secrets in the sandbox" <a href='#ref-2'>[2]</a>. That is why an agent's outbound HTTP can carry a credential the agent never holds.</p>
+      <p>Storage has two parts: Substrate writes suspended actors to an object store, and kagent keeps sessions, tasks and memory in a three-instance PostgreSQL cluster, with both products sharing one database under separate schemas and login roles.</p>
+
+      <h2 id='method'>4. Implementation and Method</h2>
+      <h3>4.1 Start order</h3>
+      <p>The order is set by what each piece reads at start, and getting it wrong shows up late. The database and its roles come first, because both products expect an existing, empty database and their own setup SQL for the roles <a href='#ref-4'>[4]</a>. Next come the trust pools: the certificate authorities for pod identities, the actor JWT pool and the egress certificate authority. These are generated once and stored as Secrets. Then the Substrate CRDs and its node agent, atelet, which downloads and unpacks the gVisor release on each node. Then the Substrate control plane, and only after its API answers, kagent, with a WorkerPool that refers to a SandboxConfig. The WorkerPool reports whether its SandboxConfig resolved, and that status is the first thing to check (Section 7).</p>
+      <p>A SandboxConfig names the sandbox class and lists the release assets, each a <code>gs://</code> tarball with a SHA-256, which atelet verifies. The sandbox needs no RuntimeClass or containerd change, because Substrate runs gVisor itself.</p>
+      <h3>4.2 Authentication in front of the controller</h3>
+      <p>The upstream trusted-proxy mode is the first non-obvious setting. Its documentation says that "the implementation parses bearer JWT claims without verifying signatures" and that it "assumes an upstream boundary already validated the signature" <a href='#ref-5'>[5]</a>. The Go code does the same thing: the claim parser is <code>ParseUnverified</code>, and its comment says that callers "must establish trust through the configured proxy or an independent verifier" <a href='#ref-6'>[6]</a>. Trusted-proxy is therefore safe only when something verifies tokens before the controller. We did not want the controller's own port exposed with that property.</p>
+      <p>Our answer was to bind the controller to loopback and place an Envoy sidecar on the pod's public port. Envoy checks the bearer token's signature, expiry and audience, forwards the request unchanged when the check passes, and returns 401 for a missing or invalid token and 403 for a wrong audience. The sidecar accepts three kinds of token: the identity provider's ID tokens for browser users, Kubernetes ServiceAccount tokens for automation, and the actor tokens that Substrate issues. Envoy's JWT filter follows the same model: a failed verification "will be rejected", and a remote key set is fetched over HTTP with a cache duration <a href='#ref-8'>[8]</a>. Our Envoy configuration is custom, and we do not claim it uses that filter by name.</p>
+      <h3>4.3 The refresh trap</h3>
+      <p>The identity provider issued access tokens that lasted ten minutes, while the oauth2-proxy session cookie lasted a week. oauth2-proxy's refresh option is off by default. Without it, the UI worked for ten minutes after sign-in and then every panel showed "could not be read", while the controller logged <code>Unauthenticated</code>. The proxy's documentation describes <code>--cookie-refresh</code> as the option that will "refresh the cookie after this duration; <code>0</code> to disable; not supported by all providers", and gives <code>--cookie-expire</code> a default of 168 hours <a href='#ref-9'>[9]</a>. The rule we use is to set the refresh interval below the access token lifetime. The failure looks like a UI bug, and the controller log is where it shows.</p>
+      <h3>4.4 Telemetry from inside the sandbox</h3>
+      <p>An agent exports traces and metrics from inside its sandbox, and the sandbox egress only lets a name through when the name matches a grant literally. A short Service name passed the grant check and then failed to resolve, because the sandbox resolver has no search domains. Every export failed with <code>name resolver error: produced zero addresses</code>, even though each agent reported its egress policy as applied. The fix was the fully qualified name, with the <code>.svc.cluster.local</code> suffix included. The lesson generalises: any in-cluster address an agent is pointed at needs the full name.</p>
+      <h2 id='results'>5. Results</h2>
+      <p>All results are from one homelab cluster, run by hand, in the weeks after installation. Counts are given where they were recorded. Nothing here is a benchmark.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 1.</strong> Deny-tests on the verifying proxy, run from a pod in the agent namespace and from a pod in the Substrate namespace. Counts per probe were not recorded.</caption>
+          <thead><tr><th>Probe</th><th class='num'>Expected</th><th class='num'>Observed</th></tr></thead>
+          <tbody>
+            <tr><td>No bearer token</td><td class='num'>401</td><td class='num'>401</td></tr>
+            <tr><td>Forged unsigned identity token, with and without an expiry claim</td><td class='num'>401</td><td class='num'>401</td></tr>
+            <tr><td>Forged ServiceAccount or actor token</td><td class='num'>401</td><td class='num'>401</td></tr>
+            <tr><td>Direct connection to the controller's plain port</td><td class='num'>refused</td><td class='num'>refused</td></tr>
+            <tr><td>Real ServiceAccount token, one agent task</td><td class='num'>completed</td><td class='num'>completed</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>These tests cover the boundary as seen from the pods around the agents. Section 6.1 returns to what that does and does not show.</p>
+      <p>The suspension race was the most interesting measurement. The controller's A2A client spans ended in an error on most successful calls. Upstream issue <a href='#ref-10'>kagent-dev/kagent#3818</a> records the mechanism. kagent's settle call triggers a suspend about 10 ms later. The agent's second telemetry flush takes 15 to 25 ms. When the flush delays the reply, the suspend cuts the connection first, and the controller serves the reply from its task store, as its code is written to do. The table gives the counts.</p>
+      <div class='tablewrap'>
+        <table>
+          <caption><strong>Table 2.</strong> Forwarded calls cut by suspension, one homelab cluster, short chats, unary and streaming together.</caption>
+          <thead><tr><th>Telemetry endpoint</th><th class='num'>Calls</th><th class='num'>Cut by suspension</th></tr></thead>
+          <tbody>
+            <tr><td>Unreachable (DNS failure)</td><td class='num'>53</td><td class='num'>0</td></tr>
+            <tr><td>Reachable, fully qualified name</td><td class='num'>11</td><td class='num'>8</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The second row shows that working telemetry made the race common, not rare. The user-visible result did not change: the seven verification chats (four unary, three streaming) all returned a completed task, and the controller's recovery path served the replies whose forwarded call had been cut. Span-based error rates were the metric that broke. For that reason the dashboards read the agent's own request span for failures, not the controller's client span.</p>
+      <p>Two more results come from the project's records. A listing of about 85 Kustomizations through the Flux tool server overflowed the 64k context of the local models, which then dropped the user's question and failed. Asking for one named object worked. A two-model comparison on an agent evaluation gave 89 of 90 and 87 of 90 from one run, after a harness bug that cut a long listing had made both models look as if they had invented a missing item.</p>
+
+      <h2 id='discussion'>6. Discussion</h2>
+      <p>The sandbox does what the upstream README says, and the boundary is narrower than it sounds. Only the actor is inside the sandbox. The controller, UI, tool server, proxies and database are ordinary pods whose security rests on the proxy chain and their configuration.</p>
+      <p>The unsafe defaults share one shape. Each component is correct for the case its designers had in mind, and each assumes that some other layer checks the request. trusted-proxy assumes a verifying proxy. oauth2-proxy assumes its refresh interval is shorter than the token. The sandbox resolver assumes a name is complete. The lesson we took is to find the assumption in the upstream documentation, write the check that tests it from outside the component, and keep that check in the replication steps.</p>
+      <p>The suspension race is an observability artifact: the error was real in the trace and not real for the user. Alerting on the controller's client-span error rate would page on successful traffic.</p>
+      <h3>6.1 Limitations and threats to validity</h3>
+      <ul class='points'>
+        <li>One cluster, one operator, and short test chats. The counts in Table 2 are small, and a different workload could give a different cut rate.</li>
+        <li>The deny-tests were not run from inside an actor sandbox, so the boundary is tested from the pods around the agents, not from within them.</li>
+        <li>We did not check, process by process, that every actor runs under the runsc runtime. The evidence is the upstream architecture, the WorkerPool status and the pod images. A process-level check on the worker node would be a stronger test.</li>
+        <li>The homelab ran kagent and Substrate 1.0.1. The replication steps in Section 7 follow the 1.1.0 documentation, which is the newest version the upstream install page describes. The two may differ in chart values.</li>
+        <li>The paper measures no throughput, cost or memory-recall quality. We did not measure them, and no result here should be read as one.</li>
+      </ul>
+
+      <h2 id='replicate'>7. Replicating This</h2>
+      <p>What follows is distilled from one cluster. It has not been rehearsed as a standalone procedure, so try it on something disposable first, and do not give an agent access to anything you care about until the refusals in Section 7.7 have been seen to work.</p>
+      <p><strong>Prerequisites.</strong> You need a Kubernetes release that serves the <code>PodCertificateRequest</code> and <code>ClusterTrustBundle</code> APIs, which the upstream install page gives as 1.37 or later <a href='#ref-4'>[4]</a>. You also need Helm 3, <code>kubectl</code>, the <code>kubectl-ate</code> plugin, a PostgreSQL 15 or later instance that you run yourself, and an S3-compatible object store. The homelab used K3s 1.37.3, a three-instance PostgreSQL cluster and kagent 1.0.1, and the steps below follow the 1.1.0 documentation, the newest the upstream install page describes. The smallest setup the upstream project describes is a single kind cluster running its development quickstart. We did not run that path, and it targets the development branch, so treat it as untested for this purpose.</p>
+
+      <h3>7.1 Pin the versions</h3>
+      <p>Upstream documents kagent and Agent Substrate at the same version, and the Substrate charts must be upgraded in separate steps from one another. Pick one release line, read its install page, and write the chart versions down before you run anything. The 1.0.1 charts we ran and the 1.1.0 page are not the same release, so check chart values against your own version first.</p>
+
+      <h3>7.2 Create the database and its roles</h3>
+      <p>Start with PostgreSQL. Both products expect an existing database, and their setup SQL creates the schemas, NOLOGIN roles and grants they run under <a href='#ref-4'>[4]</a>. Each product gets an owner login and a read-write login, and the login users must <code>SET ROLE</code> into the NOLOGIN roles, so connection strings must not carry role settings of their own. Use <code>sslmode=verify-full</code> and give clients the public root certificate only. Verify by logging in as each role and checking that it can write to its own schema and nothing else. A successful login as the admin user is a false pass. To back out, drop only the database you created, and only before any agent has written to it.</p>
+
+      <h3>7.3 Generate the trust pools before the control plane</h3>
+      <p>Substrate uses its own public-key infrastructure for component and actor identities, separate from the cluster's certificate authority. The pools are the identity certificate authorities, the actor token signing pool and the authority the egress proxy uses for credential substitution, and the upstream <code>kubectl ate admin</code> commands create them as Secrets <a href='#ref-4'>[4]</a>. They must exist before the control plane starts. The root certificate of the actor identity authority is extracted from its pool into a Secret of its own, and this is the step most often missed. Verify that the control plane reaches Ready with no log lines about missing pools; a pod that is Running but logs a fallback to a generated key is a false pass. Regenerating a pool gives every existing actor a new identity, so treat this step as one-time, and keep the material in your secret store, because a GitOps reconciler holding an older copy will restore it.</p>
+
+      <h3>7.4 Install the CRDs and the node agent</h3>
+      <p>The custom resources come first, then atelet, the DaemonSet that runs on each node. Atelet downloads the gVisor release named by the SandboxConfig, checks its SHA-256 and unpacks it, so nodes need outbound access to the release bucket <a href='#ref-1'>[1]</a>. It keeps a local copy of each snapshot before uploading it, which is why it needs the object-store settings. Atelet runs on every node it is scheduled on, including a control-plane node, so decide the node scope first, and tell the control-plane chart not to install a second atelet. Verify that the DaemonSet is ready on every node you intended and that the SandboxConfig reports a resolved version. A DaemonSet ready on only some nodes is a false pass, because workers schedule only where atelet runs. To back out, move or stop the actors on that node first; we did not test removal, so check upstream for what happens to snapshots.</p>
+
+      <h3>7.5 Install the Substrate control plane</h3>
+      <p>The control plane is the API server, the identity provider, the controller that reconciles WorkerPools, the router, the egress gateway and the credential provider. The credential provider reads Secrets for actors according to a namespace policy, and the quickstart's policy is deny-by-default, so an actor receives nothing until its namespace is granted <a href='#ref-1'>[1]</a>. The gateways also need a session key and a cookie key, generated from a cryptographic random source and held in a Secret. Without them the gateway tries to write a generated key into a read-only mount, logs a warning, and continues with unencrypted session identifiers and no cookie encryption. A healthy-looking pod proves nothing here, so check the gateway's start-up dump for AES encoders and the absence of the "failed to write generated session key" message.</p>
+
+      <h3>7.6 Install kagent and the default WorkerPool</h3>
+      <p>The controller reaches the Substrate API only from a namespace labelled <code>ate.dev/api-access=true</code>, so apply that label before the chart <a href='#ref-4'>[4]</a>. The chart then creates a WorkerPool, which asks the Substrate controller for worker pods on a sandbox class, and the pool refers to a SandboxConfig. Read the RESOLVED column as well as READY, because a pool can show a ready worker while its configuration is unresolved. Verify with a WorkerPool showing one ready worker and resolved configuration, then an agent reaching Ready. A new agent can take a minute or two while Substrate builds its golden snapshot, so allow for that before calling it a failure. Back out by deleting agents first and then the pool.</p>
+
+      <h3>7.7 Put the controller behind a verifying proxy</h3>
+      <p>This is the step where the default is unsafe, and it is worth reading the upstream source before copying anything. The <code>insecure</code> mode accepts whatever identity a caller sends. The <code>trusted-proxy</code> mode, selected with <code>config.server.auth.mode</code> <a href='#ref-11'>[11]</a>, takes the user from a bearer token's claims without checking the signature, and the upstream design note says it assumes a proxy has already verified the token <a href='#ref-5'>[5]</a>. The Go parser is unverified by design <a href='#ref-6'>[6]</a>. Safety therefore depends on a verifier that cannot be bypassed: bind the controller to loopback and put a proxy on the public port that checks signature, expiry and audience. Envoy's JWT filter rejects tokens that fail verification and fetches remote keys with a cache duration <a href='#ref-8'>[8]</a>, though our sidecar was custom. The check is a request with no token, a forged unsigned token and a forged token from another issuer, sent from another pod to the public route, each answered 401. A port-forward is a false pass, because it reaches the sidecar's loopback chain. To back out, scale the controller to zero rather than returning to <code>insecure</code>.</p>
+
+      <h3>7.8 Put the UI behind single sign-on</h3>
+      <p>Route the browser to the sign-in proxy only, and admit one identity-provider group with <code>--allowed-group</code> <a href='#ref-9'>[9]</a>. The setting that decides whether the UI keeps working is the refresh interval. The cookie can last a week while access tokens last ten minutes, and refresh is off unless you set <code>--cookie-refresh</code>, which the documentation describes as refreshing the cookie after the given duration <a href='#ref-9'>[9]</a>. Set it below the token lifetime; we used five minutes. Verify by signing in, waiting longer than the token lifetime, and reloading the agent list. A single check straight after sign-in is a false pass. The symptom of missing refresh is every panel failing while the controller logs <code>Unauthenticated</code>. Backing out is safe because the UI holds no data of its own.</p>
+
+      <h3>7.9 Name telemetry and model endpoints in full</h3>
+      <p>Egress grants match names literally, and the sandbox resolver has no search domains. A short Service name therefore passes the grant and then fails to resolve, so use the full name, ending in <code>.svc.cluster.local</code> or your cluster's domain. A model host outside the cluster needs a DNS name, because a bare IP prevents the grant from being derived. Verify with the agent's export log showing success codes. The status condition was true in our failing case, so it is not enough. Backing out means changing the endpoint value and restarting the agents.</p>
+
+      <h3>7.10 Confirm the chain end to end</h3>
+      <p>Send one real task only after the earlier checks pass. Create a temporary ServiceAccount, mint a token for the audience the controller expects, and send one A2A request with the version header the endpoint requires. The reply should complete and appear in the session. Judge the call by the agent's own request span, not by the controller's client span, which the suspension race can mark as an error on a successful call. Count completed, errored and store-served calls yourself, with telemetry reachable and unreachable, and delete the ServiceAccount afterwards, since a leftover token is a working credential.</p>
+
+      <h3>7.11 What this section could not verify</h3>
+      <p>We read the upstream 1.1.0 install page and the 1.0.1 architecture and source documents, but did not run these steps end to end on a fresh cluster. The homelab's 1.0.1 values were not compared line by line with 1.1.0, and the Envoy sidecar and object-store settings were built for our cluster. The gVisor-only claim was checked against the upstream documents and the live WorkerPool, not against processes on each node.</p>
+
+      <p><strong>Suggested extensions.</strong> Repeat the suspension measurement at larger call counts, separating unary from streaming. Compare the gVisor class with the Cloud Hypervisor class, which needs virtualization on the nodes <a href='#ref-1'>[1]</a>. Measure suspend and resume latency per turn, and run the deny-tests from inside an actor.</p>
+
+      <h2 id='conclusion'>8. Conclusion</h2>
+      <p>kagent on Agent Substrate runs each agent actor inside a gVisor sandbox and suspends it between turns, and the homelab install did that for the agent runtime while leaving the controller, UI and proxies outside the sandbox. The defaults that mattered were the authentication mode, the token refresh interval and the telemetry endpoint name, and each one failed in a way that looked like something else. The checks in Section 7 are the ones we would want a new install to pass before anyone trusts it. The measured results are from one cluster and small samples, and they should be taken as a starting point for a repeat.</p>
+
+      <h2 id='references'>References</h2>
+      <ol class='refs'>
+        <li id='ref-1'>kagent-dev, <em>Agent Substrate</em>, project README, accessed December 2026. <a href='https://github.com/kagent-dev/substrate'>https://github.com/kagent-dev/substrate</a></li>
+        <li id='ref-2'>kagent-dev, <em>Substrate architecture</em>, concepts document. <a href='https://github.com/kagent-dev/substrate/blob/main/docs/concepts/architecture.md'>https://github.com/kagent-dev/substrate/blob/main/docs/concepts/architecture.md</a></li>
+        <li id='ref-3'>kagent project, <em>Tune Agent Substrate</em>, operations guide. <a href='https://kagent.dev/docs/kagent/latest/operations/run-and-maintain/tune-agent-substrate/'>https://kagent.dev/docs/kagent/latest/operations/run-and-maintain/tune-agent-substrate/</a></li>
+        <li id='ref-4'>kagent project, <em>Installation</em>, setup guide documenting version 1.1.0 for kagent and Agent Substrate. <a href='https://kagent.dev/docs/kagent/latest/setup/installation/'>https://kagent.dev/docs/kagent/latest/setup/installation/</a></li>
+        <li id='ref-5'>kagent project, <em>OIDC proxy authentication</em>, architecture document at tag v1.0.1. <a href='https://github.com/kagent-dev/kagent/blob/v1.0.1/docs/architecture/oidc-proxy-authentication.md'>https://github.com/kagent-dev/kagent/blob/v1.0.1/docs/architecture/oidc-proxy-authentication.md</a></li>
+        <li id='ref-6'>kagent project, <em>proxy_authn.go</em>, controller source at tag v1.0.1. <a href='https://github.com/kagent-dev/kagent/blob/v1.0.1/go/core/internal/httpserver/auth/proxy_authn.go'>https://github.com/kagent-dev/kagent/blob/v1.0.1/go/core/internal/httpserver/auth/proxy_authn.go</a></li>
+        <li id='ref-7'>gVisor authors, <em>gVisor documentation</em>, including the description of runsc, the Sentry and the Gofer. <a href='https://gvisor.dev/docs/'>https://gvisor.dev/docs/</a></li>
+        <li id='ref-8'>Envoy project, <em>JWT authentication filter</em>, Envoy 1.40.2 documentation. <a href='https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_filters/jwt_authn_filter'>https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_filters/jwt_authn_filter</a></li>
+        <li id='ref-9'>oauth2-proxy project, <em>Configuration overview</em>, cookie and provider options. <a href='https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/'>https://oauth2-proxy.github.io/oauth2-proxy/configuration/overview/</a></li>
+        <li id='ref-10'>kagent-dev, <em>Issue 3818</em>, controller A2A client spans report errors on successful calls with tracing enabled (open at time of writing). <a href='https://github.com/kagent-dev/kagent/issues/3818'>https://github.com/kagent-dev/kagent/issues/3818</a></li>
+        <li id='ref-11'>kagent project, <em>Helm chart values</em>, <code>config.server.auth.mode</code>, chart at tag v1.1.0. <a href='https://github.com/kagent-dev/kagent/blob/v1.1.0/helm/kagent/values.yaml'>https://github.com/kagent-dev/kagent/blob/v1.1.0/helm/kagent/values.yaml</a></li>
+      </ol>
+
+      <div id="FAFOC">
+        <div class="footerquote">
+          <p>"If I had more time, I would have made this shorter."</p><a href="/">Top Of Page</a>
+        </div>
+      </div>
+    </div>
+  </center>
